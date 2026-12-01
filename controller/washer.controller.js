@@ -413,15 +413,6 @@ export const goOnline = catchAsync(async (req, res) => {
   assertWasherPoliciesAccepted(washer);
   assertWasherAdminApproved(washer);
 
-  // Service Areas: provider booking tabhi accept kar sakta hai jab us ke
-  // wash address ka postcode kisi ACTIVE area me ho.
-  if (status === "accepted" && !(await isProviderCovered(washer))) {
-    throw new AppError(
-      httpStatus.FORBIDDEN,
-      "Bookings aren't open in your area yet. Your wash address postcode is not in an active service area."
-    );
-  }
-
   if (!isProviderAvailableNow(washer)) {
     throw new AppError(
       httpStatus.FORBIDDEN,
