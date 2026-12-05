@@ -251,7 +251,8 @@ const userSchema = new Schema(
     // verification alag, bara kaam hai (naya integration chahiye).
     rightToWorkUK: { type: Boolean, default: false },
     rightToWorkConfirmedAt: { type: Date, default: null },
-
+    providerType: { type: String, enum: ["driveway", "local"], default: "driveway" },
+    
     isProfileCompleted: { type: Boolean, default: false },
 
     identityVerification: {

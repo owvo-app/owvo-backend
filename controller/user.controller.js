@@ -334,6 +334,7 @@ export const updateProfile = catchAsync(async (req, res) => {
 
     documentType,
     documentNumber,
+    providerType,
 
     isPrivateProperty,
     hasPermission,
@@ -516,6 +517,7 @@ export const updateProfile = catchAsync(async (req, res) => {
   // Identity verification
   // ---------------------------
   if (documentType !== undefined) user.identityVerification.documentType = documentType;
+  "providerAddress.postcode serviceLocationAddress.postcode providerType"
   if (documentNumber !== undefined) {
     user.identityVerification.documentNumber = documentNumber;
     if (!user.identityVerification.documentType) {

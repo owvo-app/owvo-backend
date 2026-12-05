@@ -1592,7 +1592,7 @@ export const getNearbyWashers = catchAsync(async (req, res) => {
 
   const washers = await User.find(query)
     .select(
-      "_id name photo isOnline isBusy dailyWashLimit location preferredServices availability providerAddress.postcode serviceLocationAddress.postcode"
+      "_id name photo isOnline isBusy dailyWashLimit location preferredServices availability providerAddress.postcode serviceLocationAddress.postcode providerType"
     )
     .populate(
       "preferredServices",
@@ -1729,6 +1729,7 @@ export const getNearbyWashers = catchAsync(async (req, res) => {
       totalRatings: rating.totalRatings,
       providerAddress: washerData.providerAddress,
       serviceLocationAddress: washerData.serviceLocationAddress,
+      providerType: washerData.providerType || "driveway",
     };
   });
 
