@@ -5,6 +5,7 @@ import AppError from "../errors/AppError.js";
 import { Booking } from "../model/booking.model.js";
 import { Rating } from "../model/rating.model.js";
 import { User } from "../model/user.model.js";
+import { TrainingModule } from "../model/trainingModule.model.js";
 import { PlatformSetting } from "../model/platformSetting.model.js";
 import { syncProviderCompletedJobs } from "../utils/completedJobs.util.js";
 import { uploadOnCloudinary } from "../utils/common.Method.js";
@@ -1243,5 +1244,26 @@ export const removeFcmToken = catchAsync(async (req, res) => {
     success: true,
     message: "Push token removed",
     data: null,
+  });
+});
+
+/**
+ * GET /user/training/modules
+ * Customer Academy — sirf customer audience ki active videos, order me.
+ * (Provider Academy is se alag hai: /washer/training/modules.)
+ */
+export const getCustomerTrainingModules = catchAsync(async (req, res) => {
+  const modules = await TrainingModule.find({
+    isActive: true,
+    audience: "customer",
+  })
+    .sort({ order: 1 })
+    .lean();
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Customer training modules fetched",
+    data: modules,
   });
 });

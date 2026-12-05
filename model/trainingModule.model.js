@@ -30,6 +30,12 @@ const trainingModuleSchema = new mongoose.Schema(
     // false = admin ne "hide" kiya, provider ko ab nahi dikhta, lekin
     // completion history mehfooz rehti hai
     isActive: { type: Boolean, default: true },
+    audience: {
+  type: String,
+  enum: ["provider", "customer"],
+  default: "provider",
+  index: true,
+},
 
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
   },

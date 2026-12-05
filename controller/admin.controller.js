@@ -5644,7 +5644,10 @@ export const resetProviderPolicyAcceptance = catchAsync(async (req, res) => {
  * Admin ki apni list — active aur inactive dono, order se.
  */
 export const getAllTrainingModules = catchAsync(async (req, res) => {
-  const modules = await TrainingModule.find({}).sort({ order: 1 }).lean();
+  const filter = {};
+  if (req.query.audience === "customer") filter.audience = "customer";
+  if (req.query.audience === "provider") filter.audience = { $ne: "customer" };
+  const modules = await TrainingModule.find(filter).sort({ order: 1 }).lean();
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -5661,7 +5664,7 @@ export const getAllTrainingModules = catchAsync(async (req, res) => {
  * Naya module banata hai — video Cloudinary par jati hai.
  */
 export const createTrainingModule = catchAsync(async (req, res) => {
-  const { title, description, topics, isMandatory } = req.body || {};
+  const { title, description, topics, isMandatory, audience } = req.body || {};
 
   if (!title || typeof title !== "string") {
     throw new AppError(httpStatus.BAD_REQUEST, "title is required");
@@ -5706,6 +5709,7 @@ export const createTrainingModule = catchAsync(async (req, res) => {
     durationSeconds: uploaded.duration ? Math.round(uploaded.duration) : null,
     order: nextOrder,
     isMandatory: isMandatory !== "false",
+    audience: audience === "customer" ? "customer" : "provider",
     createdBy: req.user?._id,
   });
 
@@ -5732,7 +5736,7 @@ export const createTrainingModule = catchAsync(async (req, res) => {
  */
 export const updateTrainingModule = catchAsync(async (req, res) => {
   const { id } = req.params;
-  const { title, description, topics, isMandatory, isActive, trainingVersion } =
+  const { title, description, topics, isMandatory, isActive, trainingVersion, audience } =
     req.body || {};
 
   const module = await TrainingModule.findById(id);
@@ -5745,6 +5749,9 @@ export const updateTrainingModule = catchAsync(async (req, res) => {
   if (Array.isArray(topics)) module.topics = topics;
   if (typeof isMandatory === "boolean") module.isMandatory = isMandatory;
   if (typeof isActive === "boolean") module.isActive = isActive;
+  if (audience === "provider" || audience === "customer") {
+    module.audience = audience;
+  }
   if (typeof trainingVersion === "string" && trainingVersion.trim()) {
     module.trainingVersion = trainingVersion.trim();
   }
@@ -5908,7 +5915,10 @@ export const deactivateTrainingModule = catchAsync(async (req, res) => {
  * Har provider ne kaunse modules mukammal kiye — admin ke liye ek jagah.
  */
 export const getTrainingCompletionOverview = catchAsync(async (req, res) => {
-  const modules = await TrainingModule.find({ isActive: true })
+  const modules = await TrainingModule.find({
+    isActive: true,
+    audience: { $ne: "customer" },
+  })
     .sort({ order: 1 })
     .select("_id title trainingVersion")
     .lean();

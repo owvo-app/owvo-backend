@@ -1993,7 +1993,7 @@ export const getWeeklyIncomeProvider = catchAsync(async (req, res) => {
 export const getTrainingModules = catchAsync(async (req, res) => {
   const provider = await User.findById(req.user._id).select("trainingResetAt");
 
-  const modules = await TrainingModule.find({ isActive: true })
+  const modules = await TrainingModule.find({ isActive: true, audience: { $ne: "customer" } })
     .sort({ order: 1 })
     .lean();
 

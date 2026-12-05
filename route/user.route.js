@@ -9,7 +9,8 @@ import {
   updateIdentityInfo,
   updateProfile,
   uploadIdentityIdFile,
-  getUserActivity
+  getUserActivity,
+  getCustomerTrainingModules
 } from "../controller/user.controller.js";
 import {
   createDataRequest,
@@ -35,6 +36,7 @@ const groupUploadedFilesByField = (req, res, next) => {
   next();
 };
 router.get("/profile", protect, getProfile);
+router.get("/training/modules", protect, getCustomerTrainingModules);
 // Service Areas (app-side): coverage check + notify-me waitlist.
 router.get("/service-areas/coverage", protect, getServiceAreaCoverage);
 router.post("/service-areas/notify-me", protect, joinServiceAreaWaitlist);
