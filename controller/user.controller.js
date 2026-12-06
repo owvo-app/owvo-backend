@@ -6,6 +6,7 @@ import { Booking } from "../model/booking.model.js";
 import { Rating } from "../model/rating.model.js";
 import { User } from "../model/user.model.js";
 import { TrainingModule } from "../model/trainingModule.model.js";
+import { BankChangeRequest } from "../model/bankChangeRequest.model.js";
 import { PlatformSetting } from "../model/platformSetting.model.js";
 import { syncProviderCompletedJobs } from "../utils/completedJobs.util.js";
 import { uploadOnCloudinary } from "../utils/common.Method.js";
@@ -888,6 +889,10 @@ export const getBankDetails = catchAsync(async (req, res) => {
 
   if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
 
+  const latestRequest = await BankChangeRequest.findOne({
+    provider: user._id,
+  }).sort({ createdAt: -1 });
+
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -895,6 +900,7 @@ export const getBankDetails = catchAsync(async (req, res) => {
     data: {
       bankDetails: maskBankDetailsForResponse(user.bankDetails),
       isBankCompleted: user.isBankCompleted,
+      verification: bankRequestSummary(latestRequest),
     },
   });
 });
@@ -912,6 +918,16 @@ export const updateBankDetails = catchAsync(async (req, res) => {
 
   const user = await User.findById(req.user._id);
   if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
+
+  // Account number / sort code ab seedha nahi badalta — pehli dafa ho
+  // ya tabdeeli, bank verification darkhwast lazmi hai taake koi
+  // payout unverified account par na jaye.
+  if (accountNumber !== undefined || sortCode !== undefined) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      "Bank account details can only be set or changed through the verification process. Please submit a bank verification request."
+    );
+  }
 
   user.bankDetails = user.bankDetails || {};
 
@@ -1265,5 +1281,179 @@ export const getCustomerTrainingModules = catchAsync(async (req, res) => {
     success: true,
     message: "Customer training modules fetched",
     data: modules,
+  });
+});
+
+// ─── Bank Verification (change / first-time requests) ─────────────────────
+// Provider bank details sirf verification ke baad active hoti hain:
+// darkhwast -> admin review -> (Stripe Connect ho to) Stripe check ->
+// approved. Tab tak purani verified details hi chalti hain.
+
+const bankRequestSummary = (r) => {
+  if (!r) return null;
+  const nd = r.newDetails || {};
+  return {
+    id: r._id,
+    type: r.type,
+    status: r.status,
+    rejectionReason: r.rejectionReason || "",
+    bankName: nd.bankName || "",
+    accountHolderName: nd.accountHolderName || "",
+    accountNumberMasked: nd.accountNumber
+      ? `•••• ${String(nd.accountNumber).slice(-4)}`
+      : "",
+    sortCodeMasked: nd.sortCode
+      ? `••-••-${String(nd.sortCode).slice(-2)}`
+      : "",
+    createdAt: r.createdAt,
+    reviewedAt: r.reviewedAt || null,
+  };
+};
+
+export const submitBankChangeRequest = catchAsync(async (req, res) => {
+  const user = await User.findById(req.user._id).select("+password");
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
+  if (user.role !== "provider") {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      "Only providers can submit bank details"
+    );
+  }
+
+  const {
+    accountHolderName,
+    address,
+    city,
+    postcode,
+    dateOfBirth,
+    accountNumber,
+    sortCode,
+    currentPassword,
+    last4,
+  } = req.body || {};
+
+  const existingPending = await BankChangeRequest.findOne({
+    provider: user._id,
+    status: "pending",
+  });
+  if (existingPending) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "You already have a bank verification request pending. Please wait for it to be reviewed."
+    );
+  }
+
+  const isInitial = !user.bankDetails?.accountNumber;
+
+  // Tabdeeli par: mojooda account ki akhri 4 digits + account password
+  // dobara — baghair in ke darkhwast aage nahi barhti.
+  if (!isInitial) {
+    const expectedLast4 = String(user.bankDetails.accountNumber).slice(-4);
+    if (!last4 || String(last4).replace(/\D/g, "") !== expectedLast4) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "The last four digits do not match your current bank account."
+      );
+    }
+    if (!currentPassword) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "Please enter your password to confirm this change."
+      );
+    }
+    const matched = await User.isPasswordMatched(
+      currentPassword,
+      user.password
+    );
+    if (!matched) {
+      throw new AppError(
+        httpStatus.UNAUTHORIZED,
+        "Your password is incorrect."
+      );
+    }
+  }
+
+  const accountDigits = String(accountNumber || "").replace(/\D/g, "");
+  if (accountDigits.length !== 8) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Enter a valid 8-digit account number"
+    );
+  }
+  const sortDigits = String(sortCode || "").replace(/\D/g, "");
+  if (sortDigits.length !== 6) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Enter a valid 6-digit sort code"
+    );
+  }
+  if (!accountHolderName || !String(accountHolderName).trim()) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Enter the account holder name"
+    );
+  }
+
+  // Bank statement lazmi hai — admin isi se details ki tasdeeq karta hai.
+  if (!req.file) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Please attach your bank statement for verification."
+    );
+  }
+  const statement = await uploadUserFile(req.file, "bank-statements");
+
+  let dob = null;
+  if (dateOfBirth) {
+    dob = new Date(dateOfBirth);
+    if (Number.isNaN(dob.getTime())) {
+      throw new AppError(httpStatus.BAD_REQUEST, "Invalid dateOfBirth");
+    }
+  }
+
+  const request = await BankChangeRequest.create({
+    provider: user._id,
+    type: isInitial ? "initial" : "change",
+    newDetails: {
+      accountHolderName: String(accountHolderName).trim(),
+      address:
+        address || user.providerAddress?.streetAddress || "",
+      city: city || user.providerAddress?.city || "",
+      postcode: postcode || user.providerAddress?.postcode || "",
+      dateOfBirth: dob || user.dateOfBirth || null,
+      accountNumber: accountDigits,
+      sortCode: sortDigits,
+      bankName: identifyBankFromSortCode(sortDigits),
+    },
+    statementUrl: statement.url,
+    statementPublicId: statement.public_id,
+    status: "pending",
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message:
+      "Bank details submitted for verification. You will be notified once they are reviewed.",
+    data: bankRequestSummary(request),
+  });
+});
+
+export const getBankChangeStatus = catchAsync(async (req, res) => {
+  const user = await User.findById(req.user._id).select("isBankCompleted");
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
+
+  const latest = await BankChangeRequest.findOne({
+    provider: user._id,
+  }).sort({ createdAt: -1 });
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Bank verification status fetched",
+    data: {
+      isBankCompleted: user.isBankCompleted,
+      request: bankRequestSummary(latest),
+    },
   });
 });

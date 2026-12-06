@@ -2,6 +2,8 @@ import express from "express";
 import {
   changePassword,
   getBankDetails,
+  submitBankChangeRequest,
+  getBankChangeStatus,
   getProfile,
   removeFcmToken,
   saveFcmToken,
@@ -53,6 +55,13 @@ router.put("/password", protect, changePassword);
 router.put("/identity/upload-id",protect,upload.array("idFile", 5),uploadIdentityIdFile);
 router.get("/bank", protect, getBankDetails);
 router.put("/bank", protect, updateBankDetails);
+router.post(
+  "/bank/change-request",
+  protect,
+  upload.single("document"),
+  submitBankChangeRequest
+);
+router.get("/bank/change-request/status", protect, getBankChangeStatus);
 router.get("/activity", protect, getUserActivity);
 router.post("/fcm-token", protect, saveFcmToken);
 router.delete("/fcm-token", protect, removeFcmToken);

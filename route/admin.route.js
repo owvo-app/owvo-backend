@@ -91,6 +91,9 @@ import {
   getProviderAcceptanceHistory,
   resetProviderPolicyAcceptance,
   getAllTrainingModules,
+  getBankChangeRequests,
+  approveBankChangeRequest,
+  rejectBankChangeRequest,
   createTrainingModule,
   updateTrainingModule,
   replaceTrainingModuleVideo,
@@ -341,6 +344,26 @@ router.patch(
   protect,
   hasDashboardMenu("washers"),
   resetProviderPolicyAcceptance
+);
+
+// ─── Bank Verifications ───────────────────────────────────────────────────
+router.get(
+  "/bank-verifications",
+  protect,
+  hasDashboardMenu("payouts-payments"),
+  getBankChangeRequests
+);
+router.post(
+  "/bank-verifications/:id/approve",
+  protect,
+  hasDashboardMenu("payouts-payments"),
+  approveBankChangeRequest
+);
+router.post(
+  "/bank-verifications/:id/reject",
+  protect,
+  hasDashboardMenu("payouts-payments"),
+  rejectBankChangeRequest
 );
 
 // ─── Training Modules (Provider Academy) ──────────────────────────────────

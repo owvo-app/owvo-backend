@@ -38,6 +38,7 @@ import { Rating } from "../model/rating.model.js";
 import { UserRating } from "../model/userRating.model.js";
 import ProviderAcceptance from "../model/providerAcceptance.model.js";
 import { TrainingModule } from "../model/trainingModule.model.js";
+import { BankChangeRequest } from "../model/bankChangeRequest.model.js";
 import { Notification } from "../model/notification.model.js";
 import { CustomerNote } from "../model/customerNote.model.js";
 import { BookingNote } from "../model/bookingNote.model.js";
@@ -7899,5 +7900,213 @@ export const releaseBookingEarning = catchAsync(async (req, res) => {
     success: true,
     message: "Earnings hold released",
     data: { bookingId: booking._id, earningHold: booking.earningHold },
+  });
+});
+
+// ─── Bank Verifications (admin review) ────────────────────────────────────
+// Provider ki bank darkhwastein: approve par (Stripe Connect ho to)
+// pehle Stripe par nayi bank lagti hai; Stripe mana kare to details
+// active NAHI hotin aur darkhwast pending hi rehti hai.
+
+const bankRequestAdminView = (r) => {
+  const nd = r.newDetails || {};
+  const p = r.provider || {};
+  return {
+    id: r._id,
+    provider: {
+      id: p._id || r.provider,
+      name: p.fullName || p.name || "",
+      email: p.email || "",
+      phoneNumber: p.phoneNumber || "",
+    },
+    type: r.type,
+    status: r.status,
+    accountHolderName: nd.accountHolderName || "",
+    bankName: nd.bankName || "",
+    accountNumberMasked: nd.accountNumber
+      ? `•••• ${String(nd.accountNumber).slice(-4)}`
+      : "",
+    sortCodeMasked: nd.sortCode
+      ? `••-••-${String(nd.sortCode).slice(-2)}`
+      : "",
+    statementUrl: r.statementUrl || "",
+    rejectionReason: r.rejectionReason || "",
+    stripeVerified: Boolean(r.stripeVerified),
+    createdAt: r.createdAt,
+    reviewedAt: r.reviewedAt || null,
+  };
+};
+
+export const getBankChangeRequests = catchAsync(async (req, res) => {
+  const filter = {};
+  if (
+    req.query.status &&
+    ["pending", "approved", "rejected"].includes(req.query.status)
+  ) {
+    filter.status = req.query.status;
+  }
+  const requests = await BankChangeRequest.find(filter)
+    .populate("provider", "fullName name email phoneNumber")
+    .sort({ createdAt: -1 })
+    .limit(200);
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Bank verification requests fetched",
+    data: requests.map(bankRequestAdminView),
+  });
+});
+
+export const approveBankChangeRequest = catchAsync(async (req, res) => {
+  const request = await BankChangeRequest.findById(req.params.id);
+  if (!request) {
+    throw new AppError(httpStatus.NOT_FOUND, "Bank request not found");
+  }
+  if (request.status !== "pending") {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "This request has already been reviewed"
+    );
+  }
+
+  const provider = await User.findById(request.provider);
+  if (!provider) {
+    throw new AppError(httpStatus.NOT_FOUND, "Provider not found");
+  }
+
+  // Stripe check pehle: Connect account ho to nayi bank wahan lagti
+  // hai. Stripe ke mana karne par yahin ruk jao — details active
+  // nahi hongi aur darkhwast pending hi rahegi.
+  let stripeVerified = false;
+  const connectAccountId = provider.stripeConnect?.accountId;
+  if (connectAccountId) {
+    try {
+      await getStripe().accounts.createExternalAccount(connectAccountId, {
+        external_account: {
+          object: "bank_account",
+          country: "GB",
+          currency: "gbp",
+          account_holder_name: request.newDetails.accountHolderName,
+          account_number: request.newDetails.accountNumber,
+          routing_number: request.newDetails.sortCode,
+        },
+        default_for_currency: true,
+      });
+      stripeVerified = true;
+    } catch (stripeError) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Stripe could not verify these bank details: ${
+          stripeError?.message || "unknown error"
+        }`
+      );
+    }
+  }
+
+  provider.bankDetails = {
+    accountHolderName: request.newDetails.accountHolderName || "",
+    address: request.newDetails.address || "",
+    city: request.newDetails.city || "",
+    postcode: request.newDetails.postcode || "",
+    dateOfBirth: request.newDetails.dateOfBirth || null,
+    accountNumber: request.newDetails.accountNumber || "",
+    sortCode: request.newDetails.sortCode || "",
+    bankName: request.newDetails.bankName || "",
+  };
+  const bd = provider.bankDetails;
+  provider.isBankCompleted = Boolean(
+    bd.accountHolderName &&
+      bd.address &&
+      bd.city &&
+      bd.postcode &&
+      bd.dateOfBirth &&
+      bd.accountNumber &&
+      bd.sortCode
+  );
+  await provider.save();
+
+  request.status = "approved";
+  request.stripeVerified = stripeVerified;
+  request.reviewedBy = req.user._id;
+  request.reviewedAt = new Date();
+  await request.save();
+
+  await notifyUser(provider._id, {
+    title: "Bank details approved",
+    body: "Your bank details have been verified and are now active for payouts.",
+    data: { type: "bank_verification", status: "approved" },
+  });
+
+  await recordActivity({
+    req,
+    action: "bank_verification.approved",
+    entityType: "BankChangeRequest",
+    entityId: request._id,
+    metadata: { provider: provider._id.toString(), stripeVerified },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Bank details approved and activated",
+    data: bankRequestAdminView({
+      ...request.toObject(),
+      provider: {
+        _id: provider._id,
+        fullName: provider.fullName,
+        name: provider.name,
+        email: provider.email,
+        phoneNumber: provider.phoneNumber,
+      },
+    }),
+  });
+});
+
+export const rejectBankChangeRequest = catchAsync(async (req, res) => {
+  const reason = (req.body?.reason || "").toString().trim();
+  if (!reason) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Please give a reason for rejection"
+    );
+  }
+
+  const request = await BankChangeRequest.findById(req.params.id);
+  if (!request) {
+    throw new AppError(httpStatus.NOT_FOUND, "Bank request not found");
+  }
+  if (request.status !== "pending") {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "This request has already been reviewed"
+    );
+  }
+
+  request.status = "rejected";
+  request.rejectionReason = reason;
+  request.reviewedBy = req.user._id;
+  request.reviewedAt = new Date();
+  await request.save();
+
+  await notifyUser(request.provider, {
+    title: "Bank details rejected",
+    body: `Your bank details could not be verified. Reason: ${reason}. Please check and submit again.`,
+    data: { type: "bank_verification", status: "rejected" },
+  });
+
+  await recordActivity({
+    req,
+    action: "bank_verification.rejected",
+    entityType: "BankChangeRequest",
+    entityId: request._id,
+    metadata: { provider: request.provider.toString(), reason },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Bank request rejected",
+    data: { id: request._id, status: request.status },
   });
 });
