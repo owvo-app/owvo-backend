@@ -336,6 +336,7 @@ const serviceEditableFields = [
   "carName",
   "carModel",
   "description",
+  "durationMinutes",
   "isActive",
 ];
 
@@ -3689,7 +3690,12 @@ export const updateAdminCatalogService = catchAsync(async (req, res) => {
 
   serviceEditableFields.forEach((field) => {
     if (req.body?.[field] !== undefined) {
-      service[field] = field === "price" ? asMoney(req.body[field]) : req.body[field];
+      service[field] =
+        field === "price"
+          ? asMoney(req.body[field])
+          : field === "durationMinutes"
+            ? Math.max(0, Math.round(Number(req.body[field]) || 0))
+            : req.body[field];
     }
   });
 
@@ -3707,6 +3713,7 @@ export const updateAdminCatalogService = catchAsync(async (req, res) => {
     carName: service.carName,
     carModel: service.carModel,
     description: service.description,
+    durationMinutes: service.durationMinutes || 0,
   };
 
   const nowActive = service.isActive !== false;
@@ -3791,6 +3798,7 @@ export const createAdminCatalogService = catchAsync(async (req, res) => {
     carName,
     carModel,
     description,
+    durationMinutes,
     isActive,
   } = req.body ?? {};
 
@@ -3831,6 +3839,7 @@ export const createAdminCatalogService = catchAsync(async (req, res) => {
     carName: carName?.toString().trim() || "Any car",
     carModel: carModel?.toString().trim() || "Any model",
     description: description?.toString().trim() || "",
+    durationMinutes: Math.max(0, Math.round(Number(durationMinutes) || 0)),
     isActive: isActive === undefined ? true : Boolean(isActive),
   });
 

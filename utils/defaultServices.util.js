@@ -151,6 +151,7 @@ export const ensureProviderServices = async (providerId) => {
       carName: catalogService.carName,
       carModel: catalogService.carModel,
       description: catalogService.description,
+      durationMinutes: catalogService.durationMinutes || 0,
     };
 
     let changed = false;
@@ -188,6 +189,7 @@ export const ensureProviderServices = async (providerId) => {
         carName: service.carName,
         carModel: service.carModel,
         description: service.description,
+        durationMinutes: service.durationMinutes || 0,
         isActive: service.isActive !== false,
         provider: providerId,
       }))

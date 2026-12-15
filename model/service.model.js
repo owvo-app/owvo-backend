@@ -42,6 +42,11 @@ const serviceSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    durationMinutes: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     isActive: {
       type: Boolean,
       default: true,
