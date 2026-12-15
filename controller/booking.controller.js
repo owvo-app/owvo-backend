@@ -519,7 +519,7 @@ export const getSingleBooking = catchAsync(async (req, res) => {
 
   const booking = await Booking.findById(id)
     .populate("user", "name email phoneNumber photo location residentialAddress providerAddress")
-    .populate("provider", "name email phoneNumber photo location providerAddress residentialAddress serviceArea")
+    .populate("provider", "name fullName email phoneNumber photo location providerAddress residentialAddress serviceLocationAddress providerType serviceArea")
     .populate("service", "title price serviceType carSize carName carModel")
     .populate("vehicle", "registrationNo make model year size image isDefault");
 
