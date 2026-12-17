@@ -35,6 +35,25 @@ import catchAsync from "../utils/catch.Async.js";
 import { refreshProviderBusyState } from "../utils/providerBusy.util.js";
 import { getTrafficEta } from "../utils/eta.util.js";
 import sendResponse from "../utils/sendResponse.js";
+import Stripe from "stripe";
+import { paymentInfo } from "../model/payment.model.js";
+import { Wallet } from "../model/wallet.model.js";
+import {
+  SEARCH_ROUND_SECONDS,
+  asMoney,
+  broadcastSearchRound,
+  cancelSearchBooking,
+  expireSearchRoundIfNeeded,
+  isSearchBooking,
+  providerSummary,
+  resolveCatalogService,
+  verifyAuthorisation,
+} from "../utils/searchBooking.util.js";
+
+const getStripe = () =>
+  new Stripe(process.env.STRIPE_SECRET_KEY, {
+    apiVersion: process.env.STRIPE_API_VERSION || "2025-11-17.clover",
+  });
 import { updateProgressOnBookingComplete } from "./opportunity.controller.js";
 
 
@@ -610,6 +629,16 @@ export const updateBookingStatus = catchAsync(async (req, res) => {
     throw new AppError(httpStatus.NOT_FOUND, "Booking not found");
   }
 
+  // Searching booking ka provider abhi hai hi nahi — yeh endpoint usay
+  // accepted/arrived nahi kar sakta. Cancel bhi search wale raaste se
+  // hoga taake card hold release ho jaye.
+  if (isSearchBooking(booking)) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "This booking is still searching for a provider"
+    );
+  }
+
   const isProvider = String(booking.provider) === String(req.user._id);
   const isOwner = String(booking.user) === String(req.user._id);
   const isAdmin = req.user?.role === "admin";
@@ -975,6 +1004,22 @@ export const cancelBooking = catchAsync(async (req, res) => {
     );
   }
 
+  // Searching / no-provider booking: hold release wala raasta.
+  if (isSearchBooking(booking)) {
+    const cancelled = await cancelSearchBooking(booking, {
+      by: "user",
+      reason:
+        typeof req.body?.reason === "string" ? req.body.reason.trim() : "",
+      req,
+    });
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Booking cancelled successfully",
+      data: cancelled,
+    });
+  }
+
   // Later booking: paid ho aur waqt 60 minute se qareeb ho to app
   // se cancel band hai — support se rabta (document D-L6).
   if (booking.bookingType === "later" && booking.payment?.status === "paid") {
@@ -1020,18 +1065,28 @@ export const cancelBooking = catchAsync(async (req, res) => {
   }
 
   // ✅ Real-time: notify the washer that the booking was cancelled
-  emitToUser(booking.provider.toString(), "booking_cancelled", {
-    bookingId: booking._id,
-    status: "cancelled",
-    message: "A booking has been cancelled by the user.",
-  });
+  // (cancel package: wajah bhi sath jati hai taake provider ko pata chale)
+  if (booking.provider) {
+    emitToUser(booking.provider.toString(), "booking_cancelled", {
+      bookingId: booking._id,
+      status: "cancelled",
+      reason: booking.cancellationReason || "",
+      cancellationReason: booking.cancellationReason || "",
+      cancelledBy: "user",
+      message: booking.cancellationReason
+        ? `A booking has been cancelled by the user. Reason: ${booking.cancellationReason}`
+        : "A booking has been cancelled by the user.",
+    });
 
-  // 🔔 Push: cancelled by customer → provider
-  notifyUser(booking.provider.toString(), {
-    title: "Booking cancelled",
-    body: "A booking was cancelled by the customer.",
-    data: { type: "booking_cancelled", bookingId: booking._id.toString() },
-  });
+    // 🔔 Push: cancelled by customer → provider
+    notifyUser(booking.provider.toString(), {
+      title: "Booking cancelled",
+      body: booking.cancellationReason
+        ? `A booking was cancelled by the customer. Reason: ${booking.cancellationReason}`
+        : "A booking was cancelled by the customer.",
+      data: { type: "booking_cancelled", bookingId: booking._id.toString() },
+    });
+  }
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -1060,6 +1115,15 @@ export const rebookBooking = catchAsync(async (req, res) => {
   const provider = prev.provider;
   const service = prev.service;
 
+  // Searching booking jo kabhi accept hi nahi hui, us ka provider hai
+  // hi nahi — rebook ke liye provider chahiye.
+  if (!provider) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "This booking has no provider to rebook with"
+    );
+  }
+
   const washer = await User.findById(provider);
   if (!washer || washer.role !== "provider") {
     throw new AppError(httpStatus.NOT_FOUND, "Washer not found");
@@ -1080,18 +1144,6 @@ export const rebookBooking = catchAsync(async (req, res) => {
   if (washer.dailyWashLimit <= 0) {
     throw new AppError(httpStatus.BAD_REQUEST, "Washer daily limit completed");
   }
-
-  // NOTE (2026-10-06): the broadcast() call below references undefined
-  // `booking`, `customerPayload`, `servicePayload`, `vehiclePayload`, so this
-  // endpoint currently 500s (dead code). Fix or remove that block before
-  // re-enabling this route in production.
-  broadcast("admin_booking_status_updated", toAdminBookingPayload(booking, {
-    user: customerPayload,
-    service: servicePayload,
-    vehicle: vehiclePayload,
-    arrivedAt: booking.arrivedAt,
-    washEndsAt: booking.washEndsAt,
-  }));
 
   const currentService = await Service.findOne({
     _id: service,
@@ -1183,6 +1235,8 @@ export const rebookBooking = catchAsync(async (req, res) => {
     status: "pending",
   });
 
+  broadcast("admin_booking_created", toAdminBookingPayload(createdBooking));
+
   // 2) Return only what the Figma page needs (trim + populate)
   const booking = await Booking.findById(createdBooking._id)
     .select(
@@ -1196,5 +1250,555 @@ export const rebookBooking = catchAsync(async (req, res) => {
     success: true,
     message: "Booking rebooked successfully",
     data: booking,
+  });
+});
+
+// ─── Uber-style searching flow ───────────────────────────────────────────────
+// POST /bookings/search            — booking + card hold / wallet check
+// POST /bookings/:id/search/start  — hold verify + round 1 broadcast
+// POST /bookings/:id/search/retry  — Try Again, agla 30s round
+// POST /bookings/:id/search/cancel — cancel + hold release
+// GET  /bookings/:id/search-status — searching screen ki haalat
+// Asal logic utils/searchBooking.util.js me hai.
+
+const searchStatePayload = async (booking) => ({
+  bookingId: booking._id.toString(),
+  status: booking.status,
+  searchRound: booking.searchRound || 0,
+  searchExpiresAt: booking.searchExpiresAt || null,
+  provider: booking.provider
+    ? await providerSummary(
+        await User.findById(booking.provider)
+          .select(
+            "_id name photo phoneNumber location providerAddress serviceLocationAddress providerType"
+          )
+          .lean()
+      )
+    : null,
+  paymentStatus: booking.payment?.status || "pending",
+  bookingType: booking.bookingType || "now",
+  scheduledAt: booking.scheduledAt || null,
+  finalPrice: booking.finalPrice,
+  currency: booking.currency || "GBP",
+});
+
+const ownSearchBooking = async (req) => {
+  const booking = await Booking.findById(req.params.id);
+  if (!booking) {
+    throw new AppError(httpStatus.NOT_FOUND, "Booking not found");
+  }
+  const isOwner = String(booking.user) === String(req.user._id);
+  const isProvider =
+    booking.provider && String(booking.provider) === String(req.user._id);
+  const isAdmin = req.user?.role === "admin";
+  if (!isOwner && !isProvider && !isAdmin) {
+    throw new AppError(httpStatus.FORBIDDEN, "Access denied");
+  }
+  return { booking, isOwner, isAdmin };
+};
+
+export const createSearchBooking = catchAsync(async (req, res) => {
+  const userId = req.user._id;
+  const {
+    service,
+    serviceId,
+    couponCode,
+    coupon,
+    addonIds,
+    addons,
+    address,
+    bookingDate,
+    postalCode,
+    vehicle,
+    vehicleId,
+    bookingType,
+    scheduledAt,
+    paymentMethod,
+    payment,
+  } = req.body || {};
+
+  const isLater = bookingType === "later";
+  const method =
+    paymentMethod === "wallet" || payment?.method === "wallet"
+      ? "wallet"
+      : "card";
+  const requestedServiceId = serviceId || service;
+  const requestedAddonIds =
+    addonIds ||
+    (Array.isArray(addons)
+      ? addons.map((a) => a?.addon || a?._id || a).filter(Boolean)
+      : undefined);
+  const requestedCouponCode = couponCode || coupon;
+
+  if (!requestedServiceId || !address) {
+    throw new AppError(httpStatus.BAD_REQUEST, "Missing required booking fields");
+  }
+  if (
+    !address.addressLine ||
+    !Number.isFinite(Number(address.latitude)) ||
+    !Number.isFinite(Number(address.longitude))
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "A valid address with latitude and longitude is required"
+    );
+  }
+
+  // Ek waqt me ek hi search — warna do card holds lag jayenge.
+  const existingSearch = await Booking.findOne({
+    user: userId,
+    status: { $in: ["searching", "no_provider"] },
+  }).select("_id");
+  if (existingSearch) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      "You already have a booking search in progress. Please finish or cancel it first."
+    );
+  }
+
+  let scheduledDate = null;
+  if (isLater) {
+    scheduledDate = new Date(scheduledAt || bookingDate);
+    if (Number.isNaN(scheduledDate.getTime())) {
+      throw new AppError(httpStatus.BAD_REQUEST, "Invalid booking date");
+    }
+    const nowMs = Date.now();
+    if (scheduledDate.getTime() < nowMs + LATER_MIN_ADVANCE_MIN * 60000) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "Later bookings must be at least 2 hours ahead"
+      );
+    }
+    if (scheduledDate.getTime() > nowMs + LATER_MAX_ADVANCE_DAYS * 24 * 60 * 60000) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "Later bookings can be made up to 30 days ahead"
+      );
+    }
+  }
+
+  // Qeemat hamesha admin catalog wali service se — client ki bheji
+  // qeemat kabhi nahi mani jati (createBooking jaisa hi usool).
+  const resolved = await resolveCatalogService(requestedServiceId);
+  if (!resolved) {
+    throw new AppError(httpStatus.NOT_FOUND, "Service not found");
+  }
+  const bookedService = resolved.catalog;
+  const price = Number(bookedService.price);
+  if (!Number.isFinite(price) || price <= 0) {
+    throw new AppError(httpStatus.BAD_REQUEST, "Invalid service price");
+  }
+
+  let selectedAddons = [];
+  let addonsTotal = 0;
+  if (requestedAddonIds !== undefined && requestedAddonIds !== null) {
+    if (!Array.isArray(requestedAddonIds)) {
+      throw new AppError(httpStatus.BAD_REQUEST, "addonIds must be an array");
+    }
+    const uniqueAddonIds = [
+      ...new Set(requestedAddonIds.map((id) => id?.toString()).filter(Boolean)),
+    ];
+    if (uniqueAddonIds.some((id) => !mongoose.Types.ObjectId.isValid(id))) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "One or more selected add-ons are not available"
+      );
+    }
+    if (uniqueAddonIds.length > 0) {
+      selectedAddons = await Addon.find({
+        _id: { $in: uniqueAddonIds },
+        isActive: true,
+      })
+        .select("_id name price")
+        .lean();
+      if (selectedAddons.length !== uniqueAddonIds.length) {
+        throw new AppError(
+          httpStatus.BAD_REQUEST,
+          "One or more selected add-ons are not available"
+        );
+      }
+      addonsTotal = asMoney(
+        selectedAddons.reduce((sum, addon) => sum + Number(addon.price), 0)
+      );
+    }
+  }
+  const subtotal = asMoney(price + addonsTotal);
+
+  let normalizedPostalCode = (postalCode || "").toString().toUpperCase().trim();
+  if (!normalizedPostalCode) {
+    const match = (address.addressLine || "")
+      .toString()
+      .match(/\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b/i);
+    if (match) {
+      const compact = match[1].replace(/\s+/g, "").toUpperCase();
+      normalizedPostalCode = `${compact.slice(0, -3)} ${compact.slice(-3)}`;
+    }
+  }
+  if (!normalizedPostalCode) {
+    throw new AppError(httpStatus.BAD_REQUEST, "postalCode is required");
+  }
+
+  const requestedVehicleId = vehicleId || vehicle;
+  let bookingVehicle = null;
+  if (requestedVehicleId) {
+    bookingVehicle = await Vehicle.findOne({
+      _id: requestedVehicleId,
+      user: userId,
+    }).lean();
+    if (!bookingVehicle) {
+      throw new AppError(httpStatus.NOT_FOUND, "Vehicle not found");
+    }
+  } else {
+    bookingVehicle =
+      (await Vehicle.findOne({ user: userId, isDefault: true }).lean()) ||
+      (await Vehicle.findOne({ user: userId }).sort({ createdAt: -1 }).lean());
+  }
+  const vehicleSnapshot = bookingVehicle
+    ? {
+        registrationNo: bookingVehicle.registrationNo || "",
+        make: bookingVehicle.make || "",
+        model: bookingVehicle.model || "",
+        year: bookingVehicle.year,
+        size: bookingVehicle.size || "",
+        image: bookingVehicle.image || "",
+      }
+    : undefined;
+
+  let discountPrice = 0;
+  let finalPrice = subtotal;
+  let appliedCoupon = null;
+  if (requestedCouponCode) {
+    const couponDoc = await Coupon.findOne({
+      couponCode: requestedCouponCode.toString().toUpperCase(),
+      isActive: true,
+    });
+    if (!couponDoc) {
+      throw new AppError(httpStatus.BAD_REQUEST, "Invalid coupon code");
+    }
+    if (couponDoc.expiresAt && couponDoc.expiresAt < new Date()) {
+      throw new AppError(httpStatus.BAD_REQUEST, "Coupon has expired");
+    }
+    if (!couponDoc.allowedPostalCodes.includes(normalizedPostalCode)) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "Coupon is not available in your area"
+      );
+    }
+    discountPrice = asMoney((subtotal * couponDoc.discountPercentage) / 100);
+    finalPrice = asMoney(Math.max(0, subtotal - discountPrice));
+    appliedCoupon = couponDoc._id;
+  }
+
+  // Wallet: abhi sirf balance check hai, debit accept par hoga.
+  if (method === "wallet" && finalPrice > 0) {
+    const wallet = await Wallet.findOne({ user: userId }).lean();
+    if (asMoney(wallet?.balance || 0) < finalPrice) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "Insufficient wallet balance for this booking."
+      );
+    }
+  }
+
+  const booking = await Booking.create({
+    user: userId,
+    provider: null,
+    service: bookedService._id,
+    price,
+    commissionRate: await getCurrentCommissionRate(),
+    addons: selectedAddons.map((addon) => ({
+      addon: addon._id,
+      name: addon.name,
+      price: addon.price,
+    })),
+    addonsTotal,
+    vehicle: bookingVehicle?._id || null,
+    vehicleSnapshot,
+    coupon: appliedCoupon,
+    discountPrice,
+    finalPrice,
+    address: {
+      addressLine: address.addressLine,
+      latitude: Number(address.latitude),
+      longitude: Number(address.longitude),
+    },
+    bookingDate: isLater ? scheduledDate : bookingDate ? new Date(bookingDate) : new Date(),
+    postalCode: normalizedPostalCode,
+    currency: "GBP",
+    payment: {
+      method: method === "wallet" ? "wallet" : "online",
+      // Card hold sheet confirm honay par lagta hai — start par verify
+      // hota hai. Wallet / £0 par abhi se "authorised" hai.
+      status: method === "wallet" || finalPrice <= 0 ? "authorised" : "pending",
+      authorisationMethod: method,
+      authorisedAt:
+        method === "wallet" || finalPrice <= 0 ? new Date() : null,
+      walletAmount: 0,
+      cardAmount: 0,
+    },
+    status: "searching",
+    searchRound: 0,
+    searchExpiresAt: null,
+    bookingType: isLater ? "later" : "now",
+    scheduledAt: isLater ? scheduledDate : null,
+    statusHistory: [
+      {
+        status: "searching",
+        at: new Date(),
+        by: "user",
+        note: isLater
+          ? "Later booking created — authorising payment"
+          : "Booking created — authorising payment",
+      },
+    ],
+  });
+
+  let clientSecret = null;
+  let paymentIntentId = null;
+  if (method === "card" && finalPrice > 0) {
+    try {
+      const paymentIntent = await getStripe().paymentIntents.create({
+        amount: Math.round(finalPrice * 100),
+        currency: "gbp",
+        // HOLD: paisa abhi nahi katega. Provider accept kare to capture,
+        // na kare / cancel ho to yehi intent cancel (release) ho jata hai.
+        capture_method: "manual",
+        automatic_payment_methods: { enabled: true },
+        metadata: {
+          userId: userId.toString(),
+          bookingId: booking._id.toString(),
+          providerId: "",
+          type: "booking",
+          owvoSearch: "1",
+          bookingType: booking.bookingType,
+          walletAmount: "0",
+          cardAmount: String(finalPrice),
+        },
+        description: `owvo booking ${booking._id}`,
+      });
+      clientSecret = paymentIntent.client_secret;
+      paymentIntentId = paymentIntent.id;
+      booking.payment.paymentIntentId = paymentIntent.id;
+      booking.payment.trxId = paymentIntent.id;
+      await booking.save();
+      await paymentInfo.create({
+        userId,
+        bookingId: booking._id,
+        providerId: null,
+        price: finalPrice,
+        currency: "GBP",
+        transactionId: paymentIntent.id,
+        paymentStatus: "pending",
+        status: "pending",
+        paymentMethod: "card",
+        type: "booking",
+        walletAmount: 0,
+        cardAmount: finalPrice,
+      });
+    } catch (stripeError) {
+      // Hold ban hi nahi paya — adhoori booking peeche na chhoro.
+      await Booking.findByIdAndDelete(booking._id).catch(() => null);
+      throw new AppError(
+        httpStatus.BAD_GATEWAY,
+        "Could not start card authorisation. Please try again."
+      );
+    }
+  }
+
+  broadcast("admin_booking_created", toAdminBookingPayload(booking));
+  recordActivity({
+    req,
+    action: "booking.search_created",
+    entityType: "booking",
+    entityId: booking._id,
+    metadata: {
+      bookingId: booking._id.toString(),
+      service: bookedService.title || "",
+      finalPrice,
+      paymentMethod: method,
+      bookingType: booking.bookingType,
+    },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message: "Booking created — authorise payment to start searching",
+    data: {
+      booking,
+      payment: {
+        clientSecret,
+        paymentIntentId,
+        amount: finalPrice,
+        method,
+      },
+    },
+  });
+});
+
+// Round shuru karna (start = round 1, retry = agla round) — hold pehle
+// verify hota hai, phir atomic update se round khulta hai aur eligible
+// providers ko broadcast jata hai.
+const beginSearchRound = async (req, res, { isRetry }) => {
+  const { booking: found, isOwner } = await ownSearchBooking(req);
+  if (!isOwner) {
+    throw new AppError(httpStatus.FORBIDDEN, "Access denied");
+  }
+  let booking = await expireSearchRoundIfNeeded(found);
+
+  if (booking.status === "accepted") {
+    // Pehle hi accept ho chuki — mojooda haalat hi jawab hai.
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Booking already accepted",
+      data: await searchStatePayload(booking),
+    });
+  }
+  if (booking.status === "cancelled") {
+    throw new AppError(httpStatus.BAD_REQUEST, "This booking has been cancelled");
+  }
+  if (booking.status === "searching" && (booking.searchRound || 0) >= 1) {
+    // Round pehle se chal raha hai (app dobara khuli / double tap) —
+    // naya round mat kholo, mojooda haalat wapas do.
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Search already in progress",
+      data: await searchStatePayload(booking),
+    });
+  }
+  if (!isRetry && booking.status === "no_provider") {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "No provider was found in the last round. Please try again."
+    );
+  }
+  if (isRetry && booking.status !== "no_provider") {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "This booking is not waiting for another search round"
+    );
+  }
+
+  const verification = await verifyAuthorisation(booking);
+  if (!verification.ok) {
+    throw new AppError(
+      httpStatus.PAYMENT_REQUIRED,
+      verification.method === "wallet"
+        ? "Insufficient wallet balance for this booking."
+        : "Card authorisation has not been completed. Please confirm payment first."
+    );
+  }
+
+  const now = new Date();
+  const nextRound = (booking.searchRound || 0) + 1;
+  const updated = await Booking.findOneAndUpdate(
+    {
+      _id: booking._id,
+      status: isRetry ? "no_provider" : "searching",
+      searchRound: booking.searchRound || 0,
+    },
+    {
+      $set: {
+        status: "searching",
+        searchRound: nextRound,
+        searchExpiresAt: new Date(now.getTime() + SEARCH_ROUND_SECONDS * 1000),
+      },
+      $push: {
+        statusHistory: {
+          status: "searching",
+          at: now,
+          by: "user",
+          note: `Search round ${nextRound} started`,
+        },
+      },
+    },
+    { new: true }
+  );
+  if (!updated) {
+    // Usi lamhe haalat badal gayi (accept/cancel/doosra tap) — taza do.
+    const fresh = await Booking.findById(booking._id);
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Search state updated",
+      data: await searchStatePayload(fresh),
+    });
+  }
+
+  const { notifiedCount } = await broadcastSearchRound(updated);
+  recordActivity({
+    req,
+    action: isRetry ? "booking.search_retry" : "booking.search_started",
+    entityType: "booking",
+    entityId: updated._id,
+    metadata: {
+      bookingId: updated._id.toString(),
+      searchRound: updated.searchRound,
+      notifiedProviders: notifiedCount,
+    },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Searching for a provider",
+    data: {
+      ...(await searchStatePayload(updated)),
+      notifiedProviders: notifiedCount,
+    },
+  });
+};
+
+export const startSearchBooking = catchAsync(async (req, res) =>
+  beginSearchRound(req, res, { isRetry: false })
+);
+
+export const retrySearchBooking = catchAsync(async (req, res) =>
+  beginSearchRound(req, res, { isRetry: true })
+);
+
+export const cancelSearchBookingEndpoint = catchAsync(async (req, res) => {
+  const { booking: found, isOwner } = await ownSearchBooking(req);
+  if (!isOwner) {
+    throw new AppError(httpStatus.FORBIDDEN, "Access denied");
+  }
+  const booking = await expireSearchRoundIfNeeded(found);
+  if (booking.status === "cancelled") {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Booking already cancelled",
+      data: await searchStatePayload(booking),
+    });
+  }
+  if (!isSearchBooking(booking)) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "This booking has already been accepted and cannot be cancelled from search"
+    );
+  }
+  const cancelled = await cancelSearchBooking(booking, {
+    by: "user",
+    reason: typeof req.body?.reason === "string" ? req.body.reason.trim() : "",
+    req,
+  });
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Booking cancelled — you have not been charged",
+    data: await searchStatePayload(cancelled),
+  });
+});
+
+export const getSearchStatus = catchAsync(async (req, res) => {
+  const { booking: found } = await ownSearchBooking(req);
+  const booking = await expireSearchRoundIfNeeded(found);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Search status fetched",
+    data: await searchStatePayload(booking),
   });
 });

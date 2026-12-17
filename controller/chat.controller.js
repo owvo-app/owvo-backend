@@ -45,7 +45,7 @@ export const getBookingMessages = catchAsync(async (req, res) => {
   const requesterId = req.user._id.toString();
   const isParticipant =
     booking.user.toString() === requesterId ||
-    booking.provider.toString() === requesterId;
+    booking.provider?.toString() === requesterId;
 
   if (!isParticipant && req.user.role !== "admin") {
     throw new AppError(httpStatus.FORBIDDEN, "Access denied");
@@ -79,7 +79,13 @@ export const sendAttachmentMessage = catchAsync(async (req, res) => {
 
   const senderId = req.user._id.toString();
   const customerId = booking.user.toString();
-  const providerId = booking.provider.toString();
+  const providerId = booking.provider?.toString();
+  if (!providerId) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Chat opens once a provider accepts your booking"
+    );
+  }
 
   if (senderId !== customerId && senderId !== providerId) {
     throw new AppError(httpStatus.FORBIDDEN, "Access denied");

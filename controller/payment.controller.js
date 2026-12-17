@@ -214,6 +214,23 @@ const markPaymentFailed = async (paymentIntent, status = "failed") => {
   if (!paymentRecord) return null;
   if (paymentRecord.status === "success") return paymentRecord;
 
+  // Searching flow ka hold release hua ho to yeh failure nahi hai.
+  if (paymentRecord.bookingId) {
+    const searchBooking = await Booking.findById(paymentRecord.bookingId)
+      .select("status payment")
+      .lean();
+    if (
+      searchBooking &&
+      (searchBooking.payment?.status === "released" ||
+        ["searching", "no_provider"].includes(searchBooking.status))
+    ) {
+      paymentRecord.paymentStatus = "released";
+      paymentRecord.status = "released";
+      await paymentRecord.save();
+      return paymentRecord;
+    }
+  }
+
   paymentRecord.paymentStatus = status;
   paymentRecord.status = status === "pending" ? "pending" : "failed";
   paymentRecord.paymentMethod =
@@ -462,6 +479,18 @@ export const createPayment = async (req, res) => {
 
     if (paymentType === "booking" && booking.payment?.status === "paid") {
       return sendFailure(res, 409, "Booking is already paid.");
+    }
+
+    if (
+      paymentType === "booking" &&
+      (["searching", "no_provider"].includes(booking.status) ||
+        booking.payment?.status === "authorised")
+    ) {
+      return sendFailure(
+        res,
+        409,
+        "Payment for this booking is already authorised."
+      );
     }
 
     // Service Areas: payment se pehle coverage dobara check — area pause
@@ -768,6 +797,29 @@ export const confirmPayment = async (req, res) => {
       });
     }
 
+    if (paymentIntent.status === "requires_capture") {
+      // Searching flow ka card hold lag gaya — paisa accept par katega.
+      if (paymentIntent.metadata?.bookingId) {
+        await Booking.findOneAndUpdate(
+          {
+            _id: paymentIntent.metadata.bookingId,
+            status: { $in: ["searching", "no_provider"] },
+          },
+          {
+            $set: {
+              "payment.status": "authorised",
+              "payment.authorisedAt": new Date(),
+            },
+          }
+        );
+      }
+      return res.status(200).json({
+        success: true,
+        message: "Payment authorised",
+        data: { paymentIntentId, authorised: true },
+      });
+    }
+
     if (paymentIntent.status === "succeeded") {
       await markPaymentSucceeded(paymentIntent);
 
@@ -838,6 +890,23 @@ export const stripeWebhook = async (req, res) => {
       const paymentIntent = obj;
       const isTopup = paymentIntent?.metadata?.type === "wallet_topup";
       switch (event.type) {
+        case "payment_intent.amount_capturable_updated":
+          // Searching flow: card hold lag gaya, capture accept par hoga.
+          if (paymentIntent.metadata?.bookingId) {
+            await Booking.findOneAndUpdate(
+              {
+                _id: paymentIntent.metadata.bookingId,
+                status: { $in: ["searching", "no_provider"] },
+              },
+              {
+                $set: {
+                  "payment.status": "authorised",
+                  "payment.authorisedAt": new Date(),
+                },
+              }
+            );
+          }
+          break;
         case "payment_intent.succeeded":
           if (isTopup) await creditWalletTopup(paymentIntent);
           else await markPaymentSucceeded(paymentIntent);

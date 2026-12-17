@@ -63,11 +63,18 @@ import {
   ensureProviderServices,
   syncProviderPreferredServices,
 } from "../utils/defaultServices.util.js";
+import {
+  cancelSearchBooking,
+  isSearchBooking,
+} from "../utils/searchBooking.util.js";
 
 const DASHBOARD_ROLES = ["admin", "staff"];
 const USER_ROLES = ["user", "admin", "provider", "staff"];
 const BOOKING_STATUSES = [
   "pending",
+  "searching",
+  "no_provider",
+  "declined",
   "accepted",
   "arrived",
   "ongoing",
@@ -80,6 +87,10 @@ const STAFF_BOOKING_STATUSES = ["accepted", "arrived", "ongoing", "completed", "
 // sakti hain - baqi sab 400. Har tabdeeli statusHistory me bhi likhi jati hai.
 const BOOKING_TRANSITIONS = {
   pending: ["accepted", "cancelled"],
+  // Searching booking admin sirf cancel kar sakta hai (hold release
+  // ke sath) — accept sirf provider ke atomic raaste se hota hai.
+  searching: ["cancelled"],
+  no_provider: ["cancelled"],
   accepted: ["arrived", "cancelled"],
   arrived: ["ongoing", "cancelled"],
   ongoing: ["completed", "cancelled"],
@@ -744,7 +755,7 @@ export const getUpcomingBookings = catchAsync(async (req, res) => {
     ...(Object.keys(dateFilter("bookingDate", req.query)).length
       ? dateFilter("bookingDate", req.query)
       : { bookingDate: { $gte: new Date() } }),
-    status: { $in: ["pending", "accepted", "arrived", "ongoing"] },
+    status: { $in: ["pending", "searching", "no_provider", "accepted", "arrived", "ongoing"] },
   })
     .populate(bookingPopulate)
     .sort({ bookingDate: 1 })
@@ -768,7 +779,7 @@ export const getTrackingLive = catchAsync(async (req, res) => {
   const now = new Date();
   const todayStart = startOfDay(now);
   const travellingSince = new Date(now.getTime() - 15 * 60 * 1000); // 15 min
-  const ACTIVE_STATUSES = ["accepted", "arrived", "ongoing"];
+  const ACTIVE_STATUSES = ["searching", "no_provider", "accepted", "arrived", "ongoing"];
 
   const [
     activeBookings,
@@ -794,7 +805,9 @@ export const getTrackingLive = catchAsync(async (req, res) => {
     Booking.distinct("provider", { status: { $in: ACTIVE_STATUSES } }),
   ]);
 
-  const busyProviderIds = new Set(providersWithActiveBooking.map(String));
+  const busyProviderIds = new Set(
+    providersWithActiveBooking.filter(Boolean).map(String)
+  );
 
   // Customers travelling — fresh live location + abhi pahunche nahi
   // (accepted = raste me, ongoing = wash shuru lekin location fresh = abhi safar me)
@@ -809,22 +822,35 @@ export const getTrackingLive = catchAsync(async (req, res) => {
   const bookings = activeBookings.map((b) => {
     const p = b.provider || {};
     const coords = p.location?.coordinates; // GeoJSON: [lng, lat]
-    const providerId = String(p._id || b.provider);
+    const providerId = p._id ? String(p._id) : null;
     return {
       id: b._id.toString(),
       status: b.status,
+      searchRound: b.searchRound || 0,
       service: b.service?.title || "Wash",
       price: b.finalPrice,
       // Washer — FIXED driveway (client: washer live movement track nahi karni)
-      washerName: p.name || "—",
+      washerName:
+        p.name ||
+        (b.status === "searching"
+          ? "Searching for a provider…"
+          : b.status === "no_provider"
+            ? "No provider found yet"
+            : "—"),
       washerPhone: p.phoneNumber || "",
       washerStatus: busyProviderIds.has(providerId)
         ? "busy"
         : !p.isOnline
           ? "offline"
           : "online",
-      drivewayLat: Array.isArray(coords) ? coords[1] : null,
-      drivewayLng: Array.isArray(coords) ? coords[0] : null,
+      // Searching booking ka provider nahi — customer ki search
+      // location hi pin hai.
+      drivewayLat: Array.isArray(coords)
+        ? coords[1]
+        : b.address?.latitude ?? null,
+      drivewayLng: Array.isArray(coords)
+        ? coords[0]
+        : b.address?.longitude ?? null,
       drivewayAddress: [
         p.serviceLocationAddress?.streetAddress,
         p.serviceLocationAddress?.city,
@@ -1468,7 +1494,11 @@ const bkBuildBookingFilters = async (query) => {
   if (query.serviceId && mongoose.Types.ObjectId.isValid(query.serviceId)) {
     filter.service = query.serviceId;
   }
-  if (["paid", "pending", "failed"].includes(query.paymentStatus)) {
+  if (
+    ["paid", "pending", "failed", "authorised", "released", "capture_failed"].includes(
+      query.paymentStatus
+    )
+  ) {
     filter["payment.status"] = query.paymentStatus;
   }
   if (query.paymentStatus === "refunded") {
@@ -1508,7 +1538,7 @@ const bkBuildBookingFilters = async (query) => {
     delete filter.bookingDate;
     filter.scheduledAt = { $gte: bkLondonStartOfToday() };
     if (!query.status) {
-      filter.status = { $in: ["pending", "accepted", "arrived", "ongoing"] };
+      filter.status = { $in: ["pending", "searching", "no_provider", "accepted", "arrived", "ongoing"] };
     }
   }
 
@@ -1637,6 +1667,8 @@ export const getAdminBookings = catchAsync(async (req, res) => {
   ]);
   const byStatus = {
     pending: 0,
+    searching: 0,
+    no_provider: 0,
     accepted: 0,
     arrived: 0,
     ongoing: 0,
@@ -1918,6 +1950,20 @@ export const updateAdminBookingStatus = catchAsync(async (req, res) => {
       httpStatus.BAD_REQUEST,
       "A cancellation reason is required"
     );
+  }
+
+  if (status === "cancelled" && isSearchBooking(booking)) {
+    const cancelled = await cancelSearchBooking(booking, {
+      by: "admin",
+      reason: cleanReason,
+      req,
+    });
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Booking cancelled and payment hold released",
+      data: cancelled,
+    });
   }
 
   // Accept modal ka Select Provider: accept ke waqt provider badla ja
@@ -6350,7 +6396,7 @@ export const getAdminBookingMessages = catchAsync(async (req, res) => {
     .lean();
 
   const customerId = booking.user.toString();
-  const providerId = booking.provider.toString();
+  const providerId = booking.provider?.toString() || null;
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -6391,7 +6437,7 @@ export const sendAdminBookingMessage = catchAsync(async (req, res) => {
     booking: booking._id,
     sender: req.user._id,
     recipient: booking.user,
-    participants: [booking.user, booking.provider, req.user._id],
+    participants: [booking.user, booking.provider, req.user._id].filter(Boolean),
     text,
   });
 
@@ -6410,7 +6456,9 @@ export const sendAdminBookingMessage = catchAsync(async (req, res) => {
   // Dono taraf live delivery + offline ho to push.
   try {
     emitToUser(booking.user.toString(), "chat_message", payload);
-    emitToUser(booking.provider.toString(), "chat_message", payload);
+    if (booking.provider) {
+      emitToUser(booking.provider.toString(), "chat_message", payload);
+    }
   } catch (e) {
     /* socket optional */
   }
@@ -6421,7 +6469,9 @@ export const sendAdminBookingMessage = catchAsync(async (req, res) => {
       data: { type: "chat_message", bookingId: booking._id.toString() },
     };
     notifyUser(booking.user.toString(), pushPayload);
-    notifyUser(booking.provider.toString(), pushPayload);
+    if (booking.provider) {
+      notifyUser(booking.provider.toString(), pushPayload);
+    }
   } catch (e) {
     /* push best effort */
   }

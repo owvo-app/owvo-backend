@@ -24,12 +24,12 @@ const paymentInfoSchema = new mongoose.Schema(
     },
     paymentStatus: {
       type: String,
-      enum: ["complete", "pending", "failed"],
+      enum: ["complete", "pending", "failed", "released"],
       default: "pending",
     },
     status: {
       type: String,
-      enum: ["success", "failed","pending"],
+      enum: ["success", "failed","pending", "released"],
       default: "pending",
     },
     txnNumber: { type: String, unique: true, sparse: true, index: true },

@@ -50,6 +50,14 @@ import {
   refreshProviderBusyState,
 } from "../utils/providerBusy.util.js";
 import sendResponse from "../utils/sendResponse.js";
+import {
+  captureAuthorisation,
+  dismissSearchPopup,
+  expireSearchRoundIfNeeded,
+  findEligibleProviders,
+  isSearchBooking,
+  providerSummary,
+} from "../utils/searchBooking.util.js";
 
 const WASHER_POLICY_VERSION = "2026-06-03";
 
@@ -492,12 +500,6 @@ export const acceptBooking = catchAsync(async (req, res) => {
     throw new AppError(httpStatus.BAD_REQUEST, "Invalid booking status");
   }
 
-  if (status !== "cancelled" && washer.dailyWashLimit <= 0) {
-    washer.isOnline = false;
-    await washer.save();
-    throw new AppError(httpStatus.BAD_REQUEST, "Wash limit completed");
-  }
-
   const booking = await Booking.findById(req.params.bookingId)
     .populate(
       "user",
@@ -508,6 +510,178 @@ export const acceptBooking = catchAsync(async (req, res) => {
 
   if (!booking) {
     throw new AppError(httpStatus.NOT_FOUND, "Booking not found");
+  }
+
+  // ── Uber-style searching booking: pehla accept jeet-ta hai ──────────
+  // Provider abhi null hai, is liye aam provider-match wala check yahan
+  // nahi lagta. Accept ATOMIC hai: sirf wohi provider jeetega jis ki
+  // update pehle lage aur round abhi zinda ho; baaqi sab ko saaf
+  // "no longer available" milega. Jeet par card hold capture / wallet
+  // debit usi lamhe hota hai.
+  if (isSearchBooking(booking) || !booking.provider) {
+    if (status !== "accepted") {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        "This booking is no longer available."
+      );
+    }
+    const live = await expireSearchRoundIfNeeded(booking);
+    if (live.status !== "searching") {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        "This booking is no longer available."
+      );
+    }
+    if (live.bookingType !== "later" && washer.dailyWashLimit <= 0) {
+      washer.isOnline = false;
+      await washer.save();
+      throw new AppError(httpStatus.BAD_REQUEST, "Wash limit completed");
+    }
+    // Eligibility dobara check — broadcast ke baad provider busy/offline
+    // ho gaya ho ya service band kar di ho to accept nahi hoga.
+    const { eligible } = await findEligibleProviders(live);
+    const mine = eligible.find(
+      (entry) => entry.provider._id.toString() === washer._id.toString()
+    );
+    if (!mine) {
+      throw new AppError(
+        httpStatus.FORBIDDEN,
+        "You are not eligible for this booking right now."
+      );
+    }
+    const now = new Date();
+    const accepted = await Booking.findOneAndUpdate(
+      {
+        _id: live._id,
+        status: "searching",
+        searchExpiresAt: { $gt: now },
+      },
+      {
+        $set: {
+          status: "accepted",
+          provider: washer._id,
+          // Booking ab jeetne walay provider ki service copy se jurti
+          // hai (qeemat catalog wali hi rehti hai).
+          service: mine.serviceCopyId,
+          paymentDeadline: null,
+        },
+        $push: {
+          statusHistory: {
+            status: "accepted",
+            at: now,
+            by: "provider",
+            note: `Accepted in search round ${live.searchRound || 1}`,
+          },
+        },
+      },
+      { new: true }
+    );
+    if (!accepted) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        "This booking is no longer available."
+      );
+    }
+
+    // Hold capture / wallet debit. Fail ho jaye to bhi accept qaim
+    // rehta hai — payment "capture_failed" mark ho kar admin ko alert
+    // jata hai (utils/searchBooking.util.js dekho).
+    const capture = await captureAuthorisation(accepted);
+    await refreshProviderBusyState(washer);
+
+    const washerPayload = toWasherSocketPayload(washer);
+    const summary = await providerSummary(washer);
+    const servicePayload = {
+      ...toServiceSocketPayload(booking.service),
+      _id: mine.serviceCopyId.toString(),
+    };
+    const vehiclePayload = toVehicleSocketPayload(booking);
+    const customerPayload = toCustomerSocketPayload(booking.user);
+    const bookingUserId =
+      booking.user?._id?.toString?.() || booking.user?.toString();
+
+    // Baaqi providers ka popup band karo.
+    dismissSearchPopup(accepted, {
+      exceptProviderId: washer._id,
+      message: "This booking was taken by another provider.",
+    });
+
+    const acceptedPayload = {
+      bookingId: accepted._id.toString(),
+      status: "accepted",
+      searchRound: accepted.searchRound,
+      paymentStatus: accepted.payment?.status,
+      washer: washerPayload,
+      provider: summary,
+      washerId: washer._id.toString(),
+      providerId: washer._id.toString(),
+      providerLatitude: washer.location?.coordinates?.[1],
+      providerLongitude: washer.location?.coordinates?.[0],
+      service: servicePayload,
+      serviceId: servicePayload?._id,
+      vehicle: vehiclePayload,
+      vehicleId: vehiclePayload?._id,
+      price: accepted.price,
+      finalPrice: accepted.finalPrice,
+      discount: accepted.discountPrice,
+      currency: accepted.currency,
+      bookingType: accepted.bookingType || "now",
+      scheduledAt: accepted.scheduledAt || null,
+      message: "Your booking has been accepted!",
+    };
+    emitToUser(bookingUserId, "booking_status_update", acceptedPayload);
+    emitToUser(bookingUserId, "booking_accepted", {
+      ...acceptedPayload,
+      message: "Your booking has been accepted! The washer is on the way.",
+    });
+    notifyUser(bookingUserId, {
+      title: "Booking accepted!",
+      body:
+        accepted.bookingType === "later"
+          ? `${washer.name || "Your washer"} accepted your scheduled wash.`
+          : `${washer.name || "Your washer"} is on the way.`,
+      data: { type: "booking_accepted", bookingId: accepted._id.toString() },
+    });
+
+    broadcast("admin_booking_status_updated", {
+      bookingId: accepted._id.toString(),
+      status: "accepted",
+      searchRound: accepted.searchRound,
+      paymentStatus: accepted.payment?.status,
+      providerId: washer._id.toString(),
+      userId: bookingUserId,
+      updatedAt: accepted.updatedAt,
+    });
+    recordActivity({
+      req,
+      action: "booking.accepted",
+      entityType: "booking",
+      entityId: accepted._id,
+      metadata: {
+        bookingId: accepted._id.toString(),
+        actor: "Washer",
+        status: "accepted",
+        searchRound: accepted.searchRound,
+        paymentCaptured: Boolean(capture.ok),
+      },
+    });
+
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Booking accepted",
+      data: {
+        booking: accepted,
+        paymentStatus: accepted.payment?.status,
+        user: customerPayload,
+      },
+    });
+  }
+
+  if (status !== "cancelled" && washer.dailyWashLimit <= 0) {
+    washer.isOnline = false;
+    await washer.save();
+    throw new AppError(httpStatus.BAD_REQUEST, "Wash limit completed");
   }
 
   if (booking.provider.toString() !== washer._id.toString()) {
@@ -771,7 +945,7 @@ export const saveBookingForLater = catchAsync(async (req, res) => {
     throw new AppError(httpStatus.NOT_FOUND, "Booking not found");
   }
 
-  if (booking.provider.toString() !== washer._id.toString()) {
+  if (booking.provider?.toString() !== washer._id.toString()) {
     throw new AppError(httpStatus.FORBIDDEN, "You cannot update this booking");
   }
 
@@ -800,7 +974,7 @@ export const unsaveBookingForLater = catchAsync(async (req, res) => {
     throw new AppError(httpStatus.NOT_FOUND, "Booking not found");
   }
 
-  if (booking.provider.toString() !== washer._id.toString()) {
+  if (booking.provider?.toString() !== washer._id.toString()) {
     throw new AppError(httpStatus.FORBIDDEN, "You cannot update this booking");
   }
 
@@ -925,7 +1099,19 @@ export const declineBooking = catchAsync(async (req, res) => {
     throw new AppError(httpStatus.NOT_FOUND, "Booking not found");
   }
 
-  if (booking.provider.toString() !== washer._id.toString()) {
+  if (isSearchBooking(booking)) {
+    await Booking.updateOne(
+      { _id: booking._id },
+      { $addToSet: { searchDeclinedBy: washer._id } }
+    );
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Booking request dismissed",
+    });
+  }
+
+  if (booking.provider?.toString() !== washer._id.toString()) {
     throw new AppError(httpStatus.FORBIDDEN, "You cannot update this booking");
   }
 

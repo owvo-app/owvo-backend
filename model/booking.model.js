@@ -7,10 +7,12 @@ const bookingSchema = new mongoose.Schema(
       ref: "User",
       required: true,
     },
+    // Searching flow me provider accept se pehle null rehta hai —
+    // is liye required nahi. Purani bookings par koi asar nahi.
     provider: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
-      required: true,
+      default: null,
     },
     service: {
       type: mongoose.Schema.Types.ObjectId,
@@ -99,11 +101,36 @@ const bookingSchema = new mongoose.Schema(
         enum: ["online", "wallet", "split"],
         default: "online",
       },
+      // "authorised" = card hold laga hai, paisa kata nahi (searching
+      // flow). "released" = hold chor diya, charge kabhi hua hi nahi.
+      // "capture_failed" = accept par capture fail — admin dekhe.
+      // "refunded" = capture ke baad mukammal refund ho gaya.
       status: {
         type: String,
-        enum: ["pending", "paid", "failed"],
+        enum: [
+          "pending",
+          "authorised",
+          "paid",
+          "failed",
+          "released",
+          "capture_failed",
+          "refunded",
+        ],
         default: "pending",
       },
+      // Searching flow ka authorisation record: kis raaste se hold
+      // laga ("card" Stripe manual-capture / "wallet" sirf balance
+      // check) aur us ka PaymentIntent.
+      authorisationMethod: {
+        type: String,
+        enum: ["", "card", "wallet"],
+        default: "",
+      },
+      paymentIntentId: { type: String, default: "" },
+      authorisedAt: { type: Date, default: null },
+      capturedAt: { type: Date, default: null },
+      releasedAt: { type: Date, default: null },
+      captureError: { type: String, trim: true, default: "" },
       trxId: {
         type: String,
       },
@@ -114,7 +141,7 @@ const bookingSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["pending", "accepted","arrived", "ongoing", "completed", "cancelled", "declined"],
+      enum: ["pending", "searching", "no_provider", "accepted","arrived", "ongoing", "completed", "cancelled", "declined"],
       default: "pending",
     },
     cancellationReason: {
@@ -124,7 +151,7 @@ const bookingSchema = new mongoose.Schema(
     },
     cancelledBy: {
       type: String,
-      enum: ["", "user", "provider", "admin"],
+      enum: ["", "user", "provider", "admin", "system"],
       default: "",
     },
     cancelledAt: {
@@ -183,6 +210,21 @@ const bookingSchema = new mongoose.Schema(
     },
     // Book for Later — scheduled booking ke fields. "now" purani
     // tamam bookings ke liye default hai (koi tabdeeli nahi).
+    // Uber-style searching rounds: round 0 = booking bani, hold laga,
+    // round abhi shuru nahi. Har round 30 second ka hota hai;
+    // searchExpiresAt guzar jaye to status "no_provider" ho jata hai
+    // aur customer Try Again se agla round shuru karta hai.
+    searchRound: { type: Number, default: 0 },
+    searchExpiresAt: { type: Date, default: null },
+    // Is round me kin providers ko request gayi (popup band karne ke
+    // liye) aur kinho ne searching ke doran decline kiya (unhe dobara
+    // tang nahi karna).
+    searchNotifiedProviders: [
+      { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    ],
+    searchDeclinedBy: [
+      { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+    ],
     bookingType: {
       type: String,
       enum: ["now", "later"],
@@ -243,5 +285,8 @@ bookingSchema.pre("save", function () {
   }
 });
 bookingSchema.index({ "address.latitude": 1, "address.longitude": 1 });
+// Searching sweep (har minute) ke liye.
+bookingSchema.index({ status: 1, searchExpiresAt: 1 });
+bookingSchema.index({ status: 1, updatedAt: 1 });
 
 export const Booking = mongoose.model("Booking", bookingSchema);
