@@ -1345,15 +1345,71 @@ export const createSearchBooking = catchAsync(async (req, res) => {
   }
 
   // Ek waqt me ek hi search — warna do card holds lag jayenge.
-  const existingSearch = await Booking.findOne({
+  // Lekin purani atki hui search (customer payment sheet / Finding
+  // screen se peeche hat gaya, hold laga hi nahi, ya round khatam hue
+  // dair ho gayi) nayi booking ko 15 minute tak nahi rok sakti:
+  // aisi stale search khud cancel (hold release) karke aage barho.
+  // Jo search asal me chal rahi hai (hold laga hai + round zinda hai,
+  // ya abhi-abhi No Providers par khari hai) us par 409 ke sath usi
+  // booking ki haalat wapas do taake app use resume kar le, dead-end
+  // error na dikhaye.
+  const existingFound = await Booking.findOne({
     user: userId,
     status: { $in: ["searching", "no_provider"] },
-  }).select("_id");
-  if (existingSearch) {
-    throw new AppError(
-      httpStatus.CONFLICT,
-      "You already have a booking search in progress. Please finish or cancel it first."
-    );
+  }).sort({ createdAt: -1 });
+  if (existingFound) {
+    const existingSearch = await expireSearchRoundIfNeeded(existingFound);
+    if (existingSearch && ["searching", "no_provider"].includes(existingSearch.status)) {
+      const nowMs = Date.now();
+      const roundLive =
+        existingSearch.status === "searching" &&
+        existingSearch.searchExpiresAt &&
+        new Date(existingSearch.searchExpiresAt).getTime() > nowMs;
+      const idleMs =
+        nowMs - new Date(existingSearch.updatedAt || existingSearch.createdAt).getTime();
+
+      // Hold asal me laga hai ya nahi? Card par status "pending" ka
+      // matlab sheet confirm nahi hui thi — lekin sheet confirm hokar
+      // start se pehle ruk jane par Stripe par hold maujood hota hai,
+      // is liye pending card ko Stripe se verify karke faisla karo.
+      // Wallet / £0 create par hi "authorised" hote hain.
+      let authorised = existingSearch.payment?.status === "authorised";
+      let verifyFailed = false;
+      if (!authorised && existingSearch.payment?.status === "pending") {
+        try {
+          const verification = await verifyAuthorisation(existingSearch);
+          authorised = Boolean(verification.ok);
+        } catch (_) {
+          // Stripe se jawab nahi aya — hold ki haalat maloom nahi,
+          // aisi booking cancel mat karo; resume ka raasta do.
+          verifyFailed = true;
+        }
+      }
+
+      const stale =
+        !verifyFailed &&
+        !roundLive &&
+        (!authorised || idleMs > 2 * 60 * 1000);
+      if (stale) {
+        await cancelSearchBooking(existingSearch, {
+          by: "system",
+          reason:
+            "Previous unfinished search replaced by a new booking — authorisation released",
+          req,
+        });
+      } else {
+        return sendResponse(res, {
+          statusCode: httpStatus.CONFLICT,
+          success: false,
+          message:
+            "You already have a booking search in progress. Please finish or cancel it first.",
+          data: {
+            ...(await searchStatePayload(existingSearch)),
+            existingSearch: true,
+          },
+        });
+      }
+    }
   }
 
   let scheduledDate = null;
