@@ -1315,6 +1315,8 @@ export const createSearchBooking = catchAsync(async (req, res) => {
     scheduledAt,
     paymentMethod,
     payment,
+    providerType,
+    vehicleSize,
   } = req.body || {};
 
   const isLater = bookingType === "later";
@@ -1515,10 +1517,17 @@ export const createSearchBooking = catchAsync(async (req, res) => {
         make: bookingVehicle.make || "",
         model: bookingVehicle.model || "",
         year: bookingVehicle.year,
-        size: bookingVehicle.size || "",
+        // Simplified flow: customer ka chuna size record ho,
+        // warna vehicle par saved size.
+        size:
+          typeof vehicleSize === "string" && vehicleSize.trim()
+            ? vehicleSize.trim().slice(0, 40)
+            : bookingVehicle.size || "",
         image: bookingVehicle.image || "",
       }
-    : undefined;
+    : typeof vehicleSize === "string" && vehicleSize.trim()
+      ? { size: vehicleSize.trim().slice(0, 40) }
+      : undefined;
 
   let discountPrice = 0;
   let finalPrice = subtotal;
@@ -1559,6 +1568,10 @@ export const createSearchBooking = catchAsync(async (req, res) => {
   const booking = await Booking.create({
     user: userId,
     provider: null,
+    requestedProviderType:
+      providerType === "driveway" || providerType === "local"
+        ? providerType
+        : null,
     service: bookedService._id,
     price,
     commissionRate: await getCurrentCommissionRate(),

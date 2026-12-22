@@ -167,10 +167,23 @@ export const findEligibleProviders = async (booking) => {
     "_id name photo phoneNumber isOnline isBusy dailyWashLimit location availability providerAddress serviceLocationAddress providerType"
   );
 
+  // Simplified flow: Driveway/Local choice — sirf usi type ke
+  // providers. providerType na ho to driveway mana jata hai
+  // (app ka purana rule). requestedProviderType null = sab.
+  const typeFiltered =
+    booking.requestedProviderType === "driveway" ||
+    booking.requestedProviderType === "local"
+      ? washers.filter(
+          (w) =>
+            (w.providerType === "local" ? "local" : "driveway") ===
+            booking.requestedProviderType
+        )
+      : washers;
+
   const declined = new Set(
     (booking.searchDeclinedBy || []).map((id) => id.toString())
   );
-  let candidates = washers.filter((w) => !declined.has(w._id.toString()));
+  let candidates = typeFiltered.filter((w) => !declined.has(w._id.toString()));
 
   // Service Areas: sirf ACTIVE area walay providers (nearby jaisa hi).
   const saState = await getServiceAreaState();

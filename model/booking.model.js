@@ -214,6 +214,14 @@ const bookingSchema = new mongoose.Schema(
     // round abhi shuru nahi. Har round 30 second ka hota hai;
     // searchExpiresAt guzar jaye to status "no_provider" ho jata hai
     // aur customer Try Again se agla round shuru karta hai.
+    // Simplified flow: customer ne Driveway/Local chuna ho to
+    // search sirf usi type ke providers ko jati hai. Null =
+    // koi bhi type (purani bookings / purana app).
+    requestedProviderType: {
+      type: String,
+      enum: ["driveway", "local", null],
+      default: null,
+    },
     searchRound: { type: Number, default: 0 },
     searchExpiresAt: { type: Date, default: null },
     // Is round me kin providers ko request gayi (popup band karne ke
