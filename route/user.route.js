@@ -19,6 +19,11 @@ import {
   deleteMyAccount,
   getMyDataRequests,
 } from "../controller/dataRequest.controller.js";
+import {
+  getBankSecurityOptions,
+  sendBankSecurityCode,
+  verifyBankSecurityCode,
+} from "../controller/bankSecurity.controller.js";
 
 import { protect } from "../middleware/auth.middleware.js";
 import { getServiceAreaCoverage, joinServiceAreaWaitlist, getMyServiceAreaStatus } from "../controller/serviceArea.controller.js";
@@ -62,6 +67,11 @@ router.post(
   submitBankChangeRequest
 );
 router.get("/bank/change-request/status", protect, getBankChangeStatus);
+// Bank-change security code (SMS/email) — token from verify-code is
+// required by POST /bank/change-request when changing an account.
+router.get("/bank/security/options", protect, getBankSecurityOptions);
+router.post("/bank/security/send-code", protect, sendBankSecurityCode);
+router.post("/bank/security/verify-code", protect, verifyBankSecurityCode);
 router.get("/activity", protect, getUserActivity);
 router.post("/fcm-token", protect, saveFcmToken);
 router.delete("/fcm-token", protect, removeFcmToken);

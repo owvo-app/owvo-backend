@@ -12,6 +12,10 @@ import { syncProviderCompletedJobs } from "../utils/completedJobs.util.js";
 import { uploadOnCloudinary } from "../utils/common.Method.js";
 import catchAsync from "../utils/catch.Async.js";
 import sendResponse from "../utils/sendResponse.js";
+import {
+  buildBankSecurityOptions,
+  verifyBankSecurityToken,
+} from "./bankSecurity.controller.js";
 
 const getPlatformSettingsDoc = async () =>
   PlatformSetting.findOneAndUpdate(
@@ -884,7 +888,7 @@ export const uploadIdentityIdFile = catchAsync(async (req, res) => {
 
 export const getBankDetails = catchAsync(async (req, res) => {
   const user = await User.findById(req.user._id).select(
-    "bankDetails isBankCompleted"
+    "bankDetails isBankCompleted email phoneNumber"
   );
 
   if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
@@ -901,6 +905,8 @@ export const getBankDetails = catchAsync(async (req, res) => {
       bankDetails: maskBankDetailsForResponse(user.bankDetails),
       isBankCompleted: user.isBankCompleted,
       verification: bankRequestSummary(latestRequest),
+      // Masked SMS/email destinations for the security-code step.
+      securityOptions: buildBankSecurityOptions(user),
     },
   });
 });
@@ -1305,6 +1311,14 @@ const bankRequestSummary = (r) => {
     sortCodeMasked: nd.sortCode
       ? `••-••-${String(nd.sortCode).slice(-2)}`
       : "",
+    // Provider ki apni pending darkhwast hai — board par sort code
+    // poora (12-34-56) dikhta hai, account number masked hi rehta hai.
+    sortCode: (() => {
+      const digits = String(nd.sortCode || "").replace(/\D/g, "");
+      return digits.length === 6
+        ? `${digits.slice(0, 2)}-${digits.slice(2, 4)}-${digits.slice(4)}`
+        : "";
+    })(),
     createdAt: r.createdAt,
     reviewedAt: r.reviewedAt || null,
   };
@@ -1328,8 +1342,10 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
     dateOfBirth,
     accountNumber,
     sortCode,
+    bankName,
     currentPassword,
     last4,
+    securityToken,
   } = req.body || {};
 
   const existingPending = await BankChangeRequest.findOne({
@@ -1345,8 +1361,10 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
 
   const isInitial = !user.bankDetails?.accountNumber;
 
-  // Tabdeeli par: mojooda account ki akhri 4 digits + account password
-  // dobara — baghair in ke darkhwast aage nahi barhti.
+  // Tabdeeli par: mojooda account ki akhri 4 digits + security
+  // verification (SMS/email code se mila token) — baghair in ke
+  // darkhwast aage nahi barhti. Purani app password bhejti hai, woh
+  // rasta bhi chalta rehta hai taake purana version na toote.
   if (!isInitial) {
     const expectedLast4 = String(user.bankDetails.accountNumber).slice(-4);
     if (!last4 || String(last4).replace(/\D/g, "") !== expectedLast4) {
@@ -1355,20 +1373,23 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
         "The last four digits do not match your current bank account."
       );
     }
-    if (!currentPassword) {
+    if (securityToken) {
+      verifyBankSecurityToken(securityToken, user._id);
+    } else if (currentPassword) {
+      const matched = await User.isPasswordMatched(
+        currentPassword,
+        user.password
+      );
+      if (!matched) {
+        throw new AppError(
+          httpStatus.UNAUTHORIZED,
+          "Your password is incorrect."
+        );
+      }
+    } else {
       throw new AppError(
         httpStatus.BAD_REQUEST,
-        "Please enter your password to confirm this change."
-      );
-    }
-    const matched = await User.isPasswordMatched(
-      currentPassword,
-      user.password
-    );
-    if (!matched) {
-      throw new AppError(
-        httpStatus.UNAUTHORIZED,
-        "Your password is incorrect."
+        "Please complete security verification"
       );
     }
   }
@@ -1423,7 +1444,12 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
       dateOfBirth: dob || user.dateOfBirth || null,
       accountNumber: accountDigits,
       sortCode: sortDigits,
-      bankName: identifyBankFromSortCode(sortDigits),
+      // Provider ne bank ka naam khud chuna ho to wohi, warna sort
+      // code se pehchana hua naam.
+      bankName:
+        bankName && String(bankName).trim()
+          ? String(bankName).trim().slice(0, 100)
+          : identifyBankFromSortCode(sortDigits),
     },
     statementUrl: statement.url,
     statementPublicId: statement.public_id,
