@@ -22,6 +22,7 @@ export const STAFF_MENUS = [
   { key: "notifications", label: "Notifications" },
   { key: "settings", label: "Settings", hint: "View only — changing settings stays admin-only" },
   { key: "system-logs", label: "System Logs" },
+  { key: "policies", label: "Policies & Acceptance Records" },
 ];
 
 export const STAFF_MENU_KEYS = STAFF_MENUS.map((m) => m.key);
@@ -111,6 +112,15 @@ export const STAFF_ACTIONS = [
     module: "settings",
     label: "Settings",
     actions: [{ key: "settings.view", label: "View settings" }],
+  },
+  {
+    module: "policies",
+    label: "Policies & Acceptance Records",
+    actions: [
+      { key: "policy.view", label: "View policies & acceptance records" },
+      { key: "policy.edit", label: "Create / edit policy documents" },
+      { key: "policy.publish", label: "Publish policy updates" },
+    ],
   },
   {
     module: "system-logs",

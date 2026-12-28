@@ -150,6 +150,25 @@ const userSchema = new Schema(
       marketplaceRulesAcceptedAt: { type: Date },
       independentContractorAgreementAccepted: { type: Boolean, default: false },
       independentContractorAgreementAcceptedAt: { type: Date },
+      // Policies phase (2026-12-29) — client documents v1.0.
+      // Customer documents + cookie policy ke flags; provider ke
+      // washerAgreement/safetyGuidelines/privacyPolicy flags upar
+      // walay hi hain (search eligibility inhi ko dekhti hai).
+      // Har document ka accepted version alag record hai taake
+      // version bump par re-acceptance manga ja sakay
+      // (GET /policies/my-status upToDate=false).
+      customerAgreementAccepted: { type: Boolean, default: false },
+      customerAgreementAcceptedAt: { type: Date },
+      customerAgreementVersion: { type: String, default: "" },
+      cancellationRefundAccepted: { type: Boolean, default: false },
+      cancellationRefundAcceptedAt: { type: Date },
+      cancellationRefundVersion: { type: String, default: "" },
+      cookiePolicyAccepted: { type: Boolean, default: false },
+      cookiePolicyAcceptedAt: { type: Date },
+      cookiePolicyVersion: { type: String, default: "" },
+      washerAgreementVersion: { type: String, default: "" },
+      safetyGuidelinesVersion: { type: String, default: "" },
+      privacyPolicyVersion: { type: String, default: "" },
       version: { type: String, default: "2026-06-03" },
     },
     availability: {

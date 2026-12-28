@@ -1,5 +1,13 @@
 import express from "express";
 import {
+  adminCreatePolicy,
+  adminGetCookieConsents,
+  adminGetPolicies,
+  adminGetPolicyAcceptances,
+  adminPublishPolicy,
+  adminUpdatePolicy,
+} from "../controller/policy.controller.js";
+import {
   getAdminTickets,
   getAdminTicketById,
   updateAdminTicket,
@@ -444,6 +452,31 @@ router.post(
   protect,
   hasDashboardMenu("washers"),
   sendVerificationReminder
+);
+
+// ─── Policies & Acceptance Records (2026-12-29) ──────────────────────────
+// Menu key "policies" — staff ko sirf tab access jab admin ne ye menu
+// diya ho; super admin hamesha.
+router.get("/policies", protect, hasDashboardMenu("policies"), adminGetPolicies);
+router.post("/policies", protect, hasDashboardMenu("policies"), adminCreatePolicy);
+router.put("/policies/:id", protect, hasDashboardMenu("policies"), adminUpdatePolicy);
+router.post(
+  "/policies/:id/publish",
+  protect,
+  hasDashboardMenu("policies"),
+  adminPublishPolicy
+);
+router.get(
+  "/policies/acceptances",
+  protect,
+  hasDashboardMenu("policies"),
+  adminGetPolicyAcceptances
+);
+router.get(
+  "/policies/cookie-consents",
+  protect,
+  hasDashboardMenu("policies"),
+  adminGetCookieConsents
 );
 
 export default router;

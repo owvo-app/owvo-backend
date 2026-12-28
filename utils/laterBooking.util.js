@@ -294,11 +294,16 @@ export const applyLaterAcceptance = async (booking) => {
   return booking.paymentDeadline;
 };
 
-// Paid later booking ka MUKAMMAL refund — asal raaste par (wallet
-// hissa foran, card hissa Stripe se). Admin ke executeRefund wala
-// hi tareeqa hai taake ledger hamesha ek jaisa rahe. Booking
-// complete nahi hui hoti, is liye earning reversal ka sawal nahi
-// (phir bhi helper mehfooz tor par chalaya jata hai).
+// Paid booking ka MUKAMMAL refund — asal raaste par (wallet hissa
+// foran, card hissa Stripe se). Admin ke executeRefund wala hi
+// tareeqa hai taake ledger hamesha ek jaisa rahe. Booking complete
+// nahi hui hoti, is liye earning reversal ka sawal nahi (phir bhi
+// helper mehfooz tor par chalaya jata hai).
+// Naam purana hai (Later ke liye bana tha) lekin Policies phase
+// (2026-12-29) se paid Wash Now provider-cancel par bhi yahi chalta
+// hai — captured payment ka refund bilkul waisa hi hai.
+// Double refund ki hifazat: pehle se refunded YA processing refund
+// maujood ho to naya refund kabhi nahi banta.
 export const refundLaterBookingInFull = async (
   booking,
   { reason, initiatedBy, decidedBy } = {}
@@ -306,7 +311,7 @@ export const refundLaterBookingInFull = async (
   if (booking.payment?.status !== "paid") return null;
   const existing = await Refund.findOne({
     booking: booking._id,
-    status: "refunded",
+    status: { $in: ["refunded", "processing"] },
   }).lean();
   if (existing) return existing;
 
@@ -392,7 +397,7 @@ export const refundLaterBookingInFull = async (
   await syncBookingRefundSummary(booking._id, decidedBy || null);
 
   try {
-    const message = `A refund of £${amount.toFixed(2)} has been processed for your cancelled scheduled booking.`;
+    const message = `A refund of £${amount.toFixed(2)} has been processed for your cancelled booking.`;
     await Notification.create({
       recipient: booking.user,
       type: "general",

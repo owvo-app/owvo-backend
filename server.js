@@ -16,6 +16,7 @@ import { initFcm } from "./utils/fcm.util.js";
 import { ensureUserIndexes } from "./utils/userIndexes.util.js";
 import { corsOriginDelegate } from "./utils/allowedOrigins.util.js";
 import { validateAuthConfiguration } from "./utils/authToken.js";
+import { ensurePolicyDocumentsSeeded } from "./utils/policySeed.util.js";
 
 
 validateAuthConfiguration();
@@ -79,6 +80,9 @@ const startServer = async () => {
   try {
     await mongoose.connect(process.env.MONGO_DB_URL);
     await ensureUserIndexes();
+    // Policies v1.0 documents idempotently seed — pehle se maujood
+    // rows (admin edits/publish) kabhi overwrite nahi hotin.
+    await ensurePolicyDocumentsSeeded();
     console.log("MongoDB connected");
 
     server.listen(PORT, HOST, () => {

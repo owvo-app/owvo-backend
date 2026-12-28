@@ -257,6 +257,15 @@ const bookingSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    // Policies phase (2026-12-29) — statutory 14-day cancellation
+    // period ke andar service shuru karne ki customer ki wazeh
+    // darkhwast (Customer Agreement Part E). Booking banne par
+    // record hoti hai; requestedAt server ka waqt hai.
+    earlyCommencement: {
+      requested: { type: Boolean, default: false },
+      policyVersion: { type: String, trim: true, default: "" },
+      requestedAt: { type: Date, default: null },
+    },
 
     currency: {
       type: String,

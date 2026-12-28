@@ -820,14 +820,23 @@ export const acceptBooking = catchAsync(async (req, res) => {
   await booking.save();
 
   // Book for Later: accept par payment deadline + customer ko Pay
-  // Now ki اطلاع; provider cancel kare aur booking paid ho to
-  // mukammal refund khud bakhud.
+  // Now ki اطلاع.
   if (booking.bookingType === "later" && status === "accepted") {
     await applyLaterAcceptance(booking);
   }
-  if (booking.bookingType === "later" && status === "cancelled") {
+  // Provider cancel kare aur booking paid ho to mukammal refund
+  // khud bakhud — Later aur paid Wash Now dono par (Customer
+  // Agreement Part B §16 / Provider Agreement §7). Pehle ye sirf
+  // Later par tha; Wash Now ka captured payment reh jata tha.
+  // Authorisation hold (abhi capture nahi) par refund helper khud
+  // kuch nahi karta (payment.status "paid" shart hai) aur double
+  // refund ki hifazat helper ke andar hai.
+  if (status === "cancelled") {
     await refundLaterBookingInFull(booking, {
-      reason: "Provider cancelled a scheduled booking",
+      reason:
+        booking.bookingType === "later"
+          ? "Provider cancelled a scheduled booking"
+          : "Provider cancelled the booking",
       initiatedBy: "provider",
       decidedBy: washer._id,
     });

@@ -54,6 +54,22 @@ const getStripe = () =>
   new Stripe(process.env.STRIPE_SECRET_KEY, {
     apiVersion: process.env.STRIPE_API_VERSION || "2025-11-17.clover",
   });
+
+// Policies phase (2026-12-29): customer ki early-commencement
+// darkhwast (14-day period ke andar service shuru karna — Customer
+// Agreement Part E). Optional hai: purana app na bheje to requested
+// false record hota hai, booking nahi rukti.
+const normalizeEarlyCommencement = (input) => {
+  if (!input || typeof input !== "object") {
+    return { requested: false, policyVersion: "", requestedAt: null };
+  }
+  const requested = input.requested === true;
+  return {
+    requested,
+    policyVersion: String(input.policyVersion || "").trim().slice(0, 50),
+    requestedAt: requested ? new Date() : null,
+  };
+};
 import { updateProgressOnBookingComplete } from "./opportunity.controller.js";
 
 
@@ -104,6 +120,7 @@ export const createBooking = catchAsync(async (req, res) => {
     vehicle,
     vehicleId,
     bookingType,
+    earlyCommencement,
   } = req.body;
 
   const isLater = bookingType === "later";
@@ -409,6 +426,7 @@ export const createBooking = catchAsync(async (req, res) => {
       status: "pending",
     },
     status: "pending",
+    earlyCommencement: normalizeEarlyCommencement(earlyCommencement),
     bookingType: isLater ? "later" : "now",
     scheduledAt: isLater ? scheduledDate : null,
     requestExpiresAt: isLater
@@ -609,7 +627,7 @@ export const getProviderBookings = catchAsync(async (req, res) => {
 
 export const updateBookingStatus = catchAsync(async (req, res) => {
   const { id } = req.params;
-  const { status } = req.body;
+  const { status, cancellationReason } = req.body;
 
   const allowedStatus = [
     "pending",
@@ -685,6 +703,13 @@ export const updateBookingStatus = catchAsync(async (req, res) => {
   }
 
   booking.status = status;
+  if (status === "cancelled") {
+    booking.cancelledBy = isProvider ? "provider" : "admin";
+    booking.cancelledAt = new Date();
+    if (typeof cancellationReason === "string" && cancellationReason.trim()) {
+      booking.cancellationReason = cancellationReason.trim().slice(0, 280);
+    }
+  }
   if (status === "completed") {
     // Commission snapshot — complete hone ke lamhe ka rate pakka.
     await applyCommissionSnapshot(booking);
@@ -703,6 +728,21 @@ export const updateBookingStatus = catchAsync(async (req, res) => {
   ];
   await booking.save();
   await refreshProviderBusyState(booking.provider);
+
+  // Policies phase (2026-12-29): provider/admin is raaste se paid
+  // booking cancel kare to mukammal refund khud bakhud (Customer
+  // Agreement Part B §16) — Later aur paid Wash Now dono. Double
+  // refund ki hifazat helper ke andar hai; unpaid/authorised par
+  // helper kuch nahi karta.
+  if (status === "cancelled") {
+    await refundLaterBookingInFull(booking, {
+      reason: isProvider
+        ? "Provider cancelled the booking"
+        : "Booking cancelled by OWVO",
+      initiatedBy: isProvider ? "provider" : "admin",
+      decidedBy: req.user._id,
+    });
+  }
 
   // System logs me booking event
   const actorLabel = isProvider ? "Washer" : isOwner ? "Customer" : "Admin";
@@ -1110,7 +1150,8 @@ export const rebookBooking = catchAsync(async (req, res) => {
   // SECURITY FIX (2026-10-06): `payment` intentionally NOT taken from req.body.
   // The client previously dictated the payment object, so bookings could be
   // marked "paid" without Stripe. Server sets payment like createBooking does.
-  const { bookingDate, address, postalCode, couponCode } = req.body;
+  const { bookingDate, address, postalCode, couponCode, earlyCommencement } =
+    req.body;
 
   const provider = prev.provider;
   const service = prev.service;
@@ -1233,6 +1274,7 @@ export const rebookBooking = catchAsync(async (req, res) => {
     payment: { method: "online", status: "pending" },
     currency: prev.currency || "GBP",
     status: "pending",
+    earlyCommencement: normalizeEarlyCommencement(earlyCommencement),
   });
 
   broadcast("admin_booking_created", toAdminBookingPayload(createdBooking));
@@ -1317,6 +1359,7 @@ export const createSearchBooking = catchAsync(async (req, res) => {
     payment,
     providerType,
     vehicleSize,
+    earlyCommencement,
   } = req.body || {};
 
   const isLater = bookingType === "later";
@@ -1606,6 +1649,7 @@ export const createSearchBooking = catchAsync(async (req, res) => {
       cardAmount: 0,
     },
     status: "searching",
+    earlyCommencement: normalizeEarlyCommencement(earlyCommencement),
     searchRound: 0,
     searchExpiresAt: null,
     bookingType: isLater ? "later" : "now",

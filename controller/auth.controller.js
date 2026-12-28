@@ -12,6 +12,14 @@ import { recordActivity } from "../utils/activityLog.util.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import sendResponse from "../utils/sendResponse.js";
 import { User } from "./../model/user.model.js";
+import {
+  audienceForRole,
+  getPolicyRequestIp,
+  normalizePolicyDocumentsInput,
+  recordCookieConsent,
+  recordPolicyAcceptances,
+} from "./policy.controller.js";
+import { POLICY_TYPES_BY_AUDIENCE } from "../model/policyDocument.model.js";
 
 
 const generateVerificationCode = () => {
@@ -75,7 +83,22 @@ const clearFailedLogin = (email) => {
 };
 
 export const register = catchAsync(async (req, res) => {
-  const { email, password, confirmPassword, role, firstName, lastName, name } = req.body;
+  const {
+    email,
+    password,
+    confirmPassword,
+    role,
+    firstName,
+    lastName,
+    name,
+    phoneNumber,
+    // Policies phase (2026-12-29): optional — purana app ye na bheje
+    // to registration waisa hi chalta hai. Naya app checkbox tick par
+    // { documents: [{type, version}], version, device, appVersion }
+    // aur alag se cookieConsent bhejta hai.
+    policyAcceptance,
+    cookieConsent,
+  } = req.body;
   const normalizedEmail = normalizeEmail(email);
   const normalizedFirstName = firstName?.toString().trim() || "";
   const normalizedLastName = lastName?.toString().trim() || "";
@@ -111,12 +134,33 @@ export const register = catchAsync(async (req, res) => {
   const allowedRoles = ["user", "provider"];
   const assignedRole = allowedRoles.includes(role) ? role : "user";
 
+  // Policy documents user banne se PEHLE validate — ghalat type par
+  // account ban kar acceptance gum nahi hona chahiye.
+  const policyDocuments = normalizePolicyDocumentsInput(
+    policyAcceptance?.documents,
+    policyAcceptance?.version || ""
+  );
+  const policyAudience = audienceForRole(assignedRole);
+  for (const { type } of policyDocuments) {
+    if (!POLICY_TYPES_BY_AUDIENCE[policyAudience].includes(type)) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Unknown policy document '${type}' for ${policyAudience} registration`
+      );
+    }
+  }
+
   
   const user = new User({
     email: normalizedEmail,
     password,
     role: assignedRole,
     name: normalizedName,
+    // Create-account board par phone number bhi hai — bheja jaye to
+    // save ho, na bheja jaye to purana behaviour (baad mein profile se).
+    ...(phoneNumber?.toString().trim()
+      ? { phoneNumber: phoneNumber.toString().trim() }
+      : {}),
     verificationInfo: { token: "", verified: true },
   });
 
@@ -143,12 +187,44 @@ export const register = catchAsync(async (req, res) => {
   user.refreshToken = refreshToken;
   await user.save();
 
-  
+  // Acceptance + cookie consent user banne ke baad record hote hain.
+  // Record fail ho jaye to registration nahi rukti (account ban chuka
+  // hai) — app GET /policies/my-status se check karke POST
+  // /policies/accept se dobara bhej sakti hai.
+  let policyRecorded = false;
+  if (policyDocuments.length > 0) {
+    try {
+      await recordPolicyAcceptances(user, policyDocuments, {
+        device: policyAcceptance?.device || "",
+        appVersion: policyAcceptance?.appVersion || "",
+        ipAddress: getPolicyRequestIp(req),
+        source: "registration",
+      });
+      policyRecorded = true;
+    } catch (err) {
+      console.error("Failed to record registration policy acceptance:", err);
+    }
+  }
+  if (cookieConsent && typeof cookieConsent === "object") {
+    try {
+      await recordCookieConsent(
+        user,
+        { ...cookieConsent, source: cookieConsent.source || "registration" },
+        { ipAddress: getPolicyRequestIp(req) }
+      );
+    } catch (err) {
+      console.error("Failed to record registration cookie consent:", err);
+    }
+  }
+
   sendResponse(res, {
     statusCode: httpStatus.CREATED,
     success: true,
     message: "User registered successfully",
-    data: getAuthResponseData(user, accessToken, refreshToken),
+    data: {
+      ...getAuthResponseData(user, accessToken, refreshToken),
+      policyRecorded,
+    },
   });
 });
 

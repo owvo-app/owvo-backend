@@ -17,6 +17,7 @@ import issueReportRoutes from "../route/issueReport.route.js";
 import addonRoutes from "../route/addon.route.js";
 import ticketRoute from "../route/ticket.route.js";
 import opportunityRoute from "../route/opportunity.route.js";
+import policyRoute from "../route/policy.route.js";
 
 
 const router = express.Router();
@@ -38,6 +39,7 @@ router.use("/reports", issueReportRoutes);
 router.use("/addons", addonRoutes);
 router.use("/tickets", ticketRoute);
 router.use("/opportunities", opportunityRoute);
+router.use("/policies", policyRoute);
 
 
 export default router;
