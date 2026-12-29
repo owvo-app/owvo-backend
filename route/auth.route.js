@@ -11,6 +11,11 @@ import {
   resendOTP,
 } from "../controller/auth.controller.js";
 import { protect } from "../middleware/auth.middleware.js";
+import {
+  resetPasswordWithToken,
+  sendPasswordResetCode,
+  verifyPasswordResetCode,
+} from "../controller/passwordReset.controller.js";
 
 const router = express.Router();
 
@@ -23,6 +28,11 @@ router.post("/change-password", protect, changePassword);
 router.post("/refresh-token", refreshToken);
 router.post("/logout", protect, logout);
 router.post("/resend-otp", resendOTP);
+// Forgot-password flow (29 Dec 2026 board): email/SMS 6-digit code,
+// verify for a short-lived reset token, then set the new password.
+router.post("/forgot-password/send", sendPasswordResetCode);
+router.post("/forgot-password/verify", verifyPasswordResetCode);
+router.post("/forgot-password/reset", resetPasswordWithToken);
 
 
 export default router;

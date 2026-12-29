@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 
-// One-time security codes for sensitive actions (bank detail changes).
+// One-time security codes for sensitive actions (bank detail changes,
+// password resets).
 // Only the SHA-256 hash of the code is stored — never the code itself —
 // so a database leak does not hand out usable codes. For SMS codes
 // issued by Twilio Verify, Twilio owns the code and this record only
@@ -15,7 +16,7 @@ const securityCodeSchema = new mongoose.Schema(
     },
     purpose: {
       type: String,
-      enum: ["bank_change"],
+      enum: ["bank_change", "password_reset"],
       required: true,
     },
     channel: {
