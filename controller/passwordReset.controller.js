@@ -14,6 +14,7 @@ import {
   toE164,
 } from "../utils/sendSms.js";
 import { User } from "../model/user.model.js";
+import { recordActivity } from "../utils/activityLog.util.js";
 import { SecurityCode } from "../model/securityCode.model.js";
 
 // Forgot-password flow (client board, 29 Dec 2026) — customers and
@@ -95,28 +96,10 @@ const parseChannelAndIdentifier = (body) => {
   return { channel, identifier };
 };
 
-export const sendPasswordResetCode = catchAsync(async (req, res) => {
-  const { channel, identifier } = parseChannelAndIdentifier(req.body);
-
-  if (channel === "sms" && !isSmsConfigured()) {
-    throw new AppError(
-      httpStatus.SERVICE_UNAVAILABLE,
-      "SMS is not available right now. Please use email instead."
-    );
-  }
-
-  const user = await findAccount(channel, identifier);
-
-  // No matching account: answer exactly as a successful send would.
-  if (!user) {
-    return sendResponse(res, {
-      statusCode: httpStatus.OK,
-      success: true,
-      message: GENERIC_SEND_MESSAGE,
-      data: { channel },
-    });
-  }
-
+// Issue a fresh email reset code for a known account (shared by the
+// public forgot-password flow and the admin provider reset). Applies
+// the same cooldown/hourly limits; throws AppError when limited.
+const issueEmailResetCode = async (user) => {
   const now = new Date();
   const recent = await SecurityCode.find({
     user: user._id,
@@ -141,28 +124,16 @@ export const sendPasswordResetCode = catchAsync(async (req, res) => {
     );
   }
 
-  const useTwilioVerify = channel === "sms" && isTwilioVerifyConfigured();
-  const code = useTwilioVerify
-    ? null
-    : String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
 
   // Send first, record after: a failed send must not burn the cooldown.
-  if (channel === "email") {
-    await sendEmail(
-      user.email,
-      "OWVO password reset code",
-      `<p>Your OWVO password reset code is <strong>${code}</strong>.</p>` +
-        `<p>It expires in 10 minutes. If you did not request this, ` +
-        `you can ignore this email — your password will not change.</p>`
-    );
-  } else if (useTwilioVerify) {
-    await sendVerifySmsCode(user.phoneNumber);
-  } else {
-    await sendSms(
-      user.phoneNumber,
-      `Your OWVO password reset code is ${code}. It expires in 10 minutes.`
-    );
-  }
+  await sendEmail(
+    user.email,
+    "OWVO password reset code",
+    `<p>Your OWVO password reset code is <strong>${code}</strong>.</p>` +
+      `<p>It expires in 10 minutes. If you did not request this, ` +
+      `you can ignore this email — your password will not change.</p>`
+  );
 
   // A newer code replaces any older unconsumed one.
   await SecurityCode.updateMany(
@@ -172,13 +143,95 @@ export const sendPasswordResetCode = catchAsync(async (req, res) => {
   await SecurityCode.create({
     user: user._id,
     purpose: PURPOSE,
-    channel,
-    provider: useTwilioVerify ? "twilio_verify" : "local",
-    codeHash: code ? hashCode(user._id, code) : null,
+    channel: "email",
+    provider: "local",
+    codeHash: hashCode(user._id, code),
     expiresAt: new Date(now.getTime() + CODE_TTL_SECONDS * 1000),
     attempts: 0,
     lastSentAt: now,
   });
+};
+
+export const sendPasswordResetCode = catchAsync(async (req, res) => {
+  const { channel, identifier } = parseChannelAndIdentifier(req.body);
+
+  if (channel === "sms" && !isSmsConfigured()) {
+    throw new AppError(
+      httpStatus.SERVICE_UNAVAILABLE,
+      "SMS is not available right now. Please use email instead."
+    );
+  }
+
+  const user = await findAccount(channel, identifier);
+
+  // No matching account: answer exactly as a successful send would.
+  if (!user) {
+    return sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: GENERIC_SEND_MESSAGE,
+      data: { channel },
+    });
+  }
+
+  if (channel === "email") {
+    await issueEmailResetCode(user);
+  } else {
+    const now = new Date();
+    const recent = await SecurityCode.find({
+      user: user._id,
+      purpose: PURPOSE,
+      lastSentAt: { $gte: new Date(now.getTime() - 60 * 60 * 1000) },
+    }).sort({ lastSentAt: -1 });
+
+    if (
+      recent[0] &&
+      now.getTime() - recent[0].lastSentAt.getTime() <
+        RESEND_COOLDOWN_SECONDS * 1000
+    ) {
+      throw new AppError(
+        httpStatus.TOO_MANY_REQUESTS,
+        "Please wait a minute before requesting another code."
+      );
+    }
+    if (recent.length >= MAX_SENDS_PER_HOUR) {
+      throw new AppError(
+        httpStatus.TOO_MANY_REQUESTS,
+        "Too many codes requested. Please try again later."
+      );
+    }
+
+    const useTwilioVerify = isTwilioVerifyConfigured();
+    const code = useTwilioVerify
+      ? null
+      : String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+
+    // Send first, record after: a failed send must not burn the cooldown.
+    if (useTwilioVerify) {
+      await sendVerifySmsCode(user.phoneNumber);
+    } else {
+      await sendSms(
+        user.phoneNumber,
+        `Your OWVO password reset code is ${code}. It expires in 10 minutes.`
+      );
+    }
+
+    // A newer code replaces any older unconsumed one.
+    await SecurityCode.updateMany(
+      { user: user._id, purpose: PURPOSE, consumedAt: null },
+      { consumedAt: now }
+    );
+    await SecurityCode.create({
+      user: user._id,
+      purpose: PURPOSE,
+      channel,
+      provider: useTwilioVerify ? "twilio_verify" : "local",
+      codeHash: code ? hashCode(user._id, code) : null,
+      expiresAt: new Date(now.getTime() + CODE_TTL_SECONDS * 1000),
+      attempts: 0,
+      lastSentAt: now,
+    });
+  }
 
   sendResponse(res, {
     statusCode: httpStatus.OK,
@@ -329,5 +382,39 @@ export const resetPasswordWithToken = catchAsync(async (req, res) => {
     success: true,
     message: "Password reset successfully.",
     data: null,
+  });
+});
+
+// POST /admin/providers/:id/reset-password — admin triggers the same
+// 6-digit email code as the app Forgot Password flow; the provider
+// verifies it in the app (Log In -> Forgot password -> Email) and
+// sets a new password there. Mirrors the customer reset option.
+export const sendProviderResetPassword = catchAsync(async (req, res) => {
+  const provider = await User.findById(req.params.id).catch(() => null);
+  if (!provider || provider.role !== "provider") {
+    throw new AppError(httpStatus.NOT_FOUND, "Provider not found.");
+  }
+  if (!provider.email) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "This provider has no email address on file."
+    );
+  }
+
+  await issueEmailResetCode(provider);
+
+  await recordActivity({
+    req,
+    action: "provider.reset_password_sent",
+    entityType: "user",
+    entityId: provider._id,
+    metadata: { email: provider.email },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Password reset code sent to the provider's email",
+    data: { providerId: provider._id },
   });
 });

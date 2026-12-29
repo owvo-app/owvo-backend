@@ -1,4 +1,5 @@
 import express from "express";
+import { sendProviderResetPassword } from "../controller/passwordReset.controller.js";
 import {
   adminCreatePolicy,
   adminGetCookieConsents,
@@ -341,6 +342,7 @@ router.patch("/users/:userId/status", protect, isAdmin, updateUserAccountStatus)
 router.patch("/users/:userId/role", protect, isAdmin, changeUserRole);
 router.delete("/users/:userId", protect, isAdmin, deleteUser);
 router.get("/providers", protect, hasDashboardMenu("washers"), getAllProviders);
+router.post("/providers/:id/reset-password", protect, hasDashboardMenu("washers"), sendProviderResetPassword);
 router.get(
   "/providers/:id/acceptance-history",
   protect,
