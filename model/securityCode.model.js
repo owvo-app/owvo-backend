@@ -2,7 +2,9 @@ import mongoose from "mongoose";
 
 // One-time security codes for sensitive actions (bank detail changes).
 // Only the SHA-256 hash of the code is stored — never the code itself —
-// so a database leak does not hand out usable codes.
+// so a database leak does not hand out usable codes. For SMS codes
+// issued by Twilio Verify, Twilio owns the code and this record only
+// tracks the send (for cooldown/rate limits) and verify attempts.
 const securityCodeSchema = new mongoose.Schema(
   {
     user: {
@@ -21,8 +23,16 @@ const securityCodeSchema = new mongoose.Schema(
       enum: ["sms", "email"],
       required: true,
     },
-    // sha256(`${userId}:${purpose}:${code}`) hex digest.
-    codeHash: { type: String, required: true },
+    // Who issued the code: "local" (email, or legacy SMS — hash below
+    // is checked here) or "twilio_verify" (SMS — Twilio checks it).
+    provider: {
+      type: String,
+      enum: ["local", "twilio_verify"],
+      default: "local",
+    },
+    // sha256(`${userId}:${purpose}:${code}`) hex digest. Null for
+    // twilio_verify records, where no code exists on this server.
+    codeHash: { type: String, default: null },
     // Code is valid only while expiresAt is in the future (checked in
     // every query — the TTL index below is just cleanup).
     expiresAt: { type: Date, required: true },

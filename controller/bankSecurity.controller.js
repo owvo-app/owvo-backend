@@ -7,7 +7,13 @@ import { User } from "../model/user.model.js";
 import catchAsync from "../utils/catch.Async.js";
 import { sendEmail } from "../utils/sendEmail.js";
 import sendResponse from "../utils/sendResponse.js";
-import { isSmsConfigured, sendSms } from "../utils/sendSms.js";
+import {
+  checkVerifySmsCode,
+  isSmsConfigured,
+  isTwilioVerifyConfigured,
+  sendSms,
+  sendVerifySmsCode,
+} from "../utils/sendSms.js";
 
 // Bank-change security verification: before a provider can change their
 // payout bank account, a 6-digit code is sent to the phone/email already
@@ -17,6 +23,10 @@ import { isSmsConfigured, sendSms } from "../utils/sendSms.js";
 // The code is only ever sent to the destination on the user record —
 // never to an address/number supplied in the request — and only its
 // hash is stored. The code itself is never returned in any response.
+// SMS codes are issued and checked by Twilio Verify when it is
+// configured (this server never sees the code); email codes — and
+// legacy SMS, when only an Auth Token/from-number are configured —
+// use the hashed local flow below.
 
 const PURPOSE = "bank_change";
 const CODE_TTL_SECONDS = 600; // 10 minutes
@@ -176,7 +186,13 @@ export const sendBankSecurityCode = catchAsync(async (req, res) => {
     );
   }
 
-  const code = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  // SMS via Twilio Verify: Twilio generates and owns the code, so
+  // there is no local code to hash. Email (and legacy SMS) generate
+  // the code here and store only its hash.
+  const useTwilioVerify = channel === "sms" && isTwilioVerifyConfigured();
+  const code = useTwilioVerify
+    ? null
+    : String(crypto.randomInt(0, 1000000)).padStart(6, "0");
 
   // Any earlier unconsumed code stops working the moment a new one is sent.
   await SecurityCode.updateMany(
@@ -188,7 +204,8 @@ export const sendBankSecurityCode = catchAsync(async (req, res) => {
     user: user._id,
     purpose: PURPOSE,
     channel,
-    codeHash: hashCode(user._id, code),
+    provider: useTwilioVerify ? "twilio_verify" : "local",
+    codeHash: code ? hashCode(user._id, code) : null,
     expiresAt: new Date(now.getTime() + CODE_TTL_SECONDS * 1000),
     attempts: 0,
     lastSentAt: now,
@@ -196,7 +213,9 @@ export const sendBankSecurityCode = catchAsync(async (req, res) => {
   });
 
   try {
-    if (channel === "sms") {
+    if (useTwilioVerify) {
+      await sendVerifySmsCode(destination);
+    } else if (channel === "sms") {
       await sendSms(
         destination,
         `Your OWVO security code is ${code}. It expires in 10 minutes. Never share this code with anyone.`
@@ -274,11 +293,20 @@ export const verifyBankSecurityCode = catchAsync(async (req, res) => {
     );
   }
 
-  const expected = Buffer.from(record.codeHash, "hex");
-  const provided = Buffer.from(hashCode(user._id, code), "hex");
-  const matched =
-    expected.length === provided.length &&
-    crypto.timingSafeEqual(expected, provided);
+  let matched;
+  if (record.provider === "twilio_verify") {
+    // Twilio issued this SMS code, so Twilio checks it — against the
+    // phone number on the account, never a number from the request.
+    // A Twilio-side failure throws (502/429) and does not burn one of
+    // the provider's attempts; only a definite "not approved" counts.
+    matched = await checkVerifySmsCode(user.phoneNumber, code);
+  } else {
+    const expected = Buffer.from(record.codeHash || "", "hex");
+    const provided = Buffer.from(hashCode(user._id, code), "hex");
+    matched =
+      expected.length === provided.length &&
+      crypto.timingSafeEqual(expected, provided);
+  }
 
   if (!matched) {
     record.attempts += 1;
