@@ -54,20 +54,31 @@ export const toE164 = (value) => {
 };
 
 const twilioError = async (response, fallbackMessage) => {
-  // Surface Twilio's own error message when there is one (e.g. an
-  // invalid destination number) — but never the credentials.
+  // Surface Twilio's own error code and message when there is one
+  // (e.g. an invalid destination number, or a compliance block) so
+  // the exact cause can be identified in the Twilio console — but
+  // never the credentials or the full destination number.
   let detail = "";
+  let code = null;
   try {
     const payload = await response.json();
+    if (payload?.code != null) code = payload.code;
     if (payload?.message) detail = ` ${String(payload.message).slice(0, 200)}`;
   } catch (error) {
     // Non-JSON error body — the generic message below is enough.
   }
+  console.error(
+    `[twilio] request failed: code=${code ?? "unknown"} httpStatus=${response.status} message=${detail.trim() || "(no message)"}`
+  );
+  const codePart =
+    code != null
+      ? ` (Twilio error ${code}, HTTP ${response.status})`
+      : ` (HTTP ${response.status})`;
   return new AppError(
     response.status === 429
       ? httpStatus.TOO_MANY_REQUESTS
       : httpStatus.BAD_GATEWAY,
-    `${fallbackMessage}${detail} Please try email verification instead.`
+    `${fallbackMessage.replace(/\.$/, "")}${codePart}.${detail} Please try email verification instead.`
   );
 };
 
