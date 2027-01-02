@@ -7,6 +7,17 @@ import { Rating } from "../model/rating.model.js";
 import { User } from "../model/user.model.js";
 import { TrainingModule } from "../model/trainingModule.model.js";
 import { BankChangeRequest } from "../model/bankChangeRequest.model.js";
+import { Payout } from "../model/payout.model.js";
+import { recordActivity } from "../utils/activityLog.util.js";
+import {
+  MAX_BANK_ACCOUNTS,
+  defaultBankAccountId,
+  defaultVerifiedBankAccount,
+  ensureBankAccounts,
+  serializeBankAccount,
+  serializeBankAccounts,
+  syncDefaultBankDetails,
+} from "../utils/bankAccounts.util.js";
 import { PlatformSetting } from "../model/platformSetting.model.js";
 import { syncProviderCompletedJobs } from "../utils/completedJobs.util.js";
 import { uploadOnCloudinary } from "../utils/common.Method.js";
@@ -104,7 +115,12 @@ const resolveProviderDailyWashLimitMax = (user, settings) => {
 };
 
 const buildProfilePayload = async (user) => {
-  if (user.role !== "provider") return user;
+  if (user.role !== "provider") {
+    const plain = user.toObject();
+    plain.bankAccounts = serializeBankAccounts(user);
+    plain.bankDetails = maskBankDetailsForResponse(user.bankDetails);
+    return plain;
+  }
 
   const [settings, completedJobs] = await Promise.all([
     getPlatformSettingsDoc(),
@@ -114,6 +130,9 @@ const buildProfilePayload = async (user) => {
   return {
     ...user.toObject(),
     bankDetails: maskBankDetailsForResponse(user.bankDetails),
+    bankAccounts: serializeBankAccounts(user),
+    defaultBankAccountId: defaultBankAccountId(user),
+    bankVerificationStatus: user.bankVerificationStatus || "none",
     dailyWashLimitMax: resolveProviderDailyWashLimitMax(user, settings),
     completedJobs,
   };
@@ -139,6 +158,8 @@ export const getProfile = catchAsync(async (req, res) => {
     user.isBusy = false;
     await user.save();
   }
+
+  if (user.role === "provider") await ensureBankAccounts(user);
 
   const data = await buildProfilePayload(user);
 
@@ -560,8 +581,21 @@ export const updateProfile = catchAsync(async (req, res) => {
     if (bankAge < 18) throw new AppError(httpStatus.BAD_REQUEST, "Bank date of birth must be 18 years or older");
     user.bankDetails.dateOfBirth = new Date(bankDateOfBirth);
   }
-  if (accountNumber !== undefined) user.bankDetails.accountNumber = accountNumber;
-  if (sortCode !== undefined) user.bankDetails.sortCode = sortCode;
+  // Account number / sort code profile se seedha nahi badalta —
+  // sirf bank verification se (PUT /bank par bhi yehi pabandi hai).
+  // Wahi purani value dobara bhejna (form ka hissa) theek hai.
+  const digitsOnly = (v) => String(v || "").replace(/\D/g, "");
+  if (
+    (accountNumber !== undefined &&
+      digitsOnly(accountNumber) !== digitsOnly(user.bankDetails.accountNumber)) ||
+    (sortCode !== undefined &&
+      digitsOnly(sortCode) !== digitsOnly(user.bankDetails.sortCode))
+  ) {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      "Bank account details can only be set or changed through the verification process. Please submit a bank verification request."
+    );
+  }
 
   // ---------------------------
   // File uploads
@@ -894,10 +928,11 @@ export const uploadIdentityIdFile = catchAsync(async (req, res) => {
 
 export const getBankDetails = catchAsync(async (req, res) => {
   const user = await User.findById(req.user._id).select(
-    "bankDetails isBankCompleted email phoneNumber"
+    "bankDetails bankAccounts bankVerificationStatus isBankCompleted email phoneNumber role dateOfBirth providerAddress"
   );
 
   if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
+  await ensureBankAccounts(user);
 
   const latestRequest = await BankChangeRequest.findOne({
     provider: user._id,
@@ -910,6 +945,9 @@ export const getBankDetails = catchAsync(async (req, res) => {
     data: {
       bankDetails: maskBankDetailsForResponse(user.bankDetails),
       isBankCompleted: user.isBankCompleted,
+      bankVerificationStatus: user.bankVerificationStatus || "none",
+      accounts: serializeBankAccounts(user),
+      defaultBankAccountId: defaultBankAccountId(user),
       verification: bankRequestSummary(latestRequest),
       // Masked SMS/email destinations for the security-code step.
       securityOptions: buildBankSecurityOptions(user),
@@ -930,6 +968,7 @@ export const updateBankDetails = catchAsync(async (req, res) => {
 
   const user = await User.findById(req.user._id);
   if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
+  await ensureBankAccounts(user);
 
   // Account number / sort code ab seedha nahi badalta — pehli dafa ho
   // ya tabdeeli, bank verification darkhwast lazmi hai taake koi
@@ -999,17 +1038,28 @@ export const updateBankDetails = catchAsync(async (req, res) => {
     user.bankDetails.bankName = identifyBankFromSortCode(digits);
   }
 
-  const bd = user.bankDetails;
-  const completed =
-    bd.accountHolderName &&
-    bd.address &&
-    bd.city &&
-    bd.postcode &&
-    bd.dateOfBirth &&
-    bd.accountNumber &&
-    bd.sortCode;
-
-  user.isBankCompleted = Boolean(completed);
+  // Personal fields (holder/address/city/postcode) default verified
+  // account par bhi likho, warna agli sync purani values wapas le
+  // aayegi. Account number/sort code yahan badalta hi nahi.
+  const defaultAccount = defaultVerifiedBankAccount(user);
+  if (defaultAccount) {
+    defaultAccount.accountHolderName = user.bankDetails.accountHolderName;
+    defaultAccount.bankAddress = user.bankDetails.address;
+    defaultAccount.city = user.bankDetails.city;
+    defaultAccount.postcode = user.bankDetails.postcode;
+    syncDefaultBankDetails(user);
+  } else {
+    const bd = user.bankDetails;
+    user.isBankCompleted = Boolean(
+      bd.accountHolderName &&
+        bd.address &&
+        bd.city &&
+        bd.postcode &&
+        bd.dateOfBirth &&
+        bd.accountNumber &&
+        bd.sortCode
+    );
+  }
 
   const hasPublicLiabilityInsurance = Boolean(
     user.publicLiabilityInsurance?.document?.url || user.insurance?.document?.url
@@ -1354,9 +1404,14 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
     securityToken,
   } = req.body || {};
 
+  await ensureBankAccounts(user);
+
+  // Multi-bank me 'add' wali pending darkhwast ke saath legacy
+  // change/initial chal sakti hai; ek waqt me ek hi legacy pending.
   const existingPending = await BankChangeRequest.findOne({
     provider: user._id,
     status: "pending",
+    type: { $in: ["initial", "change"] },
   });
   if (existingPending) {
     throw new AppError(
@@ -1365,14 +1420,15 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
     );
   }
 
-  const isInitial = !user.bankDetails?.accountNumber;
+  const currentDefault = defaultVerifiedBankAccount(user);
+  const isInitial = !currentDefault;
 
   // Tabdeeli par: mojooda account ki akhri 4 digits + security
   // verification (SMS/email code se mila token) — baghair in ke
   // darkhwast aage nahi barhti. Purani app password bhejti hai, woh
   // rasta bhi chalta rehta hai taake purana version na toote.
   if (!isInitial) {
-    const expectedLast4 = String(user.bankDetails.accountNumber).slice(-4);
+    const expectedLast4 = String(currentDefault.accountNumber).slice(-4);
     if (!last4 || String(last4).replace(/\D/g, "") !== expectedLast4) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
@@ -1438,6 +1494,20 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
     }
   }
 
+  // Duplicate (rejected ke ilawa) account dobara pending nahi banta.
+  const duplicate = (user.bankAccounts || []).find(
+    (a) =>
+      a.status !== "rejected" &&
+      a.accountNumber === accountDigits &&
+      a.sortCode === sortDigits
+  );
+  if (duplicate) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      "This bank account has already been added."
+    );
+  }
+
   const request = await BankChangeRequest.create({
     provider: user._id,
     type: isInitial ? "initial" : "change",
@@ -1462,12 +1532,38 @@ export const submitBankChangeRequest = catchAsync(async (req, res) => {
     status: "pending",
   });
 
+  // Multi-bank: pending account bhi banta hai, request se linked.
+  user.bankAccounts.push({
+    bankName: request.newDetails.bankName,
+    accountHolderName: request.newDetails.accountHolderName,
+    accountNumber: accountDigits,
+    sortCode: sortDigits,
+    bankAddress: request.newDetails.address,
+    city: request.newDetails.city,
+    postcode: request.newDetails.postcode,
+    statement: { public_id: statement.public_id, url: statement.url },
+    status: "pending",
+    rejectionReason: "",
+    isDefault: false,
+    stripeExternalAccountId: "",
+    bankChangeRequestId: request._id,
+    verifiedAt: null,
+  });
+  const pendingAccount = user.bankAccounts[user.bankAccounts.length - 1];
+  request.bankAccountId = pendingAccount._id;
+  await request.save();
+  syncDefaultBankDetails(user);
+  await user.save();
+
   sendResponse(res, {
     statusCode: httpStatus.CREATED,
     success: true,
     message:
       "Bank details submitted for verification. You will be notified once they are reviewed.",
-    data: bankRequestSummary(request),
+    data: {
+      ...bankRequestSummary(request),
+      account: serializeBankAccount(pendingAccount),
+    },
   });
 });
 
@@ -1487,5 +1583,299 @@ export const getBankChangeStatus = catchAsync(async (req, res) => {
       isBankCompleted: user.isBankCompleted,
       request: bankRequestSummary(latest),
     },
+  });
+});
+
+// ─── Multi-bank accounts ─────────────────────────────────────────────
+// GET    /user/bank/accounts
+// POST   /user/bank/accounts            (multipart, securityToken lazmi)
+// DELETE /user/bank/accounts/:id        ({ securityToken } lazmi)
+// PATCH  /user/bank/accounts/:id/default (sirf verified)
+
+const bankAccountsPayload = (user) => ({
+  accounts: serializeBankAccounts(user),
+  defaultBankAccountId: defaultBankAccountId(user),
+});
+
+const loadProviderForBankAccounts = async (req) => {
+  const user = await User.findById(req.user._id);
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
+  if (user.role !== "provider") {
+    throw new AppError(
+      httpStatus.FORBIDDEN,
+      "Only providers can manage bank accounts"
+    );
+  }
+  await ensureBankAccounts(user);
+  return user;
+};
+
+export const getBankAccounts = catchAsync(async (req, res) => {
+  const user = await User.findById(req.user._id);
+  if (!user) throw new AppError(httpStatus.NOT_FOUND, "User not found");
+  await ensureBankAccounts(user);
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Bank accounts fetched successfully",
+    data: bankAccountsPayload(user),
+  });
+});
+
+export const addBankAccount = catchAsync(async (req, res) => {
+  const user = await loadProviderForBankAccounts(req);
+  const {
+    bankName,
+    accountHolderName,
+    accountNumber,
+    sortCode,
+    bankAddress,
+    address,
+    city,
+    postcode,
+    securityToken,
+  } = req.body || {};
+
+  // Naya account jorna bhi sensitive hai — security code ka token
+  // lazmi, pehla account ho tab bhi.
+  verifyBankSecurityToken(securityToken, user._id);
+
+  const accountDigits = String(accountNumber || "").replace(/\D/g, "");
+  if (accountDigits.length !== 8) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Enter a valid 8-digit account number"
+    );
+  }
+  const sortDigits = String(sortCode || "").replace(/\D/g, "");
+  if (sortDigits.length !== 6) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Enter a valid 6-digit sort code"
+    );
+  }
+  if (!accountHolderName || !String(accountHolderName).trim()) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Enter the account holder name"
+    );
+  }
+  if (!req.file) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Please attach your bank statement for verification."
+    );
+  }
+
+  const activeAccounts = (user.bankAccounts || []).filter(
+    (a) => a.status !== "rejected"
+  );
+  if (activeAccounts.length >= MAX_BANK_ACCOUNTS) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      `You can add up to ${MAX_BANK_ACCOUNTS} bank accounts.`
+    );
+  }
+  const duplicate = activeAccounts.find(
+    (a) => a.accountNumber === accountDigits && a.sortCode === sortDigits
+  );
+  if (duplicate) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      "This bank account has already been added."
+    );
+  }
+
+  const resolvedBankName =
+    bankName && String(bankName).trim()
+      ? String(bankName).trim().slice(0, 100)
+      : identifyBankFromSortCode(sortDigits);
+  const resolvedAddress =
+    bankAddress || address || user.providerAddress?.streetAddress || "";
+  const resolvedCity = city || user.providerAddress?.city || "";
+  const resolvedPostcode = postcode || user.providerAddress?.postcode || "";
+
+  const statement = await uploadUserFile(req.file, "bank-statements");
+
+  const request = await BankChangeRequest.create({
+    provider: user._id,
+    type: "add",
+    newDetails: {
+      accountHolderName: String(accountHolderName).trim(),
+      address: resolvedAddress,
+      city: resolvedCity,
+      postcode: resolvedPostcode,
+      dateOfBirth: user.dateOfBirth || null,
+      accountNumber: accountDigits,
+      sortCode: sortDigits,
+      bankName: resolvedBankName,
+    },
+    statementUrl: statement.url,
+    statementPublicId: statement.public_id,
+    status: "pending",
+  });
+
+  user.bankAccounts.push({
+    bankName: resolvedBankName,
+    accountHolderName: String(accountHolderName).trim(),
+    accountNumber: accountDigits,
+    sortCode: sortDigits,
+    bankAddress: resolvedAddress,
+    city: resolvedCity,
+    postcode: resolvedPostcode,
+    statement: { public_id: statement.public_id, url: statement.url },
+    status: "pending",
+    rejectionReason: "",
+    isDefault: false,
+    stripeExternalAccountId: "",
+    bankChangeRequestId: request._id,
+    verifiedAt: null,
+  });
+  const account = user.bankAccounts[user.bankAccounts.length - 1];
+  request.bankAccountId = account._id;
+  await request.save();
+  syncDefaultBankDetails(user);
+  await user.save();
+
+  await recordActivity({
+    req,
+    action: "bank_account.add_requested",
+    entityType: "BankChangeRequest",
+    entityId: request._id,
+    metadata: {
+      bankAccountId: account._id.toString(),
+      bankName: resolvedBankName,
+      accountNumberMasked: serializeBankAccount(account).accountNumberMasked,
+    },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message:
+      "Bank account submitted for verification. You will be notified once it is reviewed.",
+    data: serializeBankAccount(account),
+  });
+});
+
+export const deleteBankAccount = catchAsync(async (req, res) => {
+  const user = await loadProviderForBankAccounts(req);
+  const { securityToken } = req.body || {};
+  verifyBankSecurityToken(securityToken, user._id);
+
+  const account = (user.bankAccounts || []).find(
+    (a) => String(a._id) === String(req.params.id)
+  );
+  if (!account) {
+    throw new AppError(httpStatus.NOT_FOUND, "Bank account not found");
+  }
+
+  // Is account par payout chal raha ho to delete nahi — paisa kahan
+  // gaya, is ka record account ke baghair adhoora reh jayega.
+  const activePayout = await Payout.findOne({
+    provider: user._id,
+    bankAccountId: account._id,
+    status: { $in: ["pending", "processing"] },
+  }).select("_id");
+  if (activePayout) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      "This bank account has a payout in progress and cannot be deleted yet."
+    );
+  }
+
+  const wasDefault = Boolean(account.isDefault);
+  const masked = serializeBankAccount(account);
+
+  // Linked pending darkhwast cancel — admin queue se hat jayegi.
+  await BankChangeRequest.updateMany(
+    {
+      provider: user._id,
+      status: "pending",
+      $or: [
+        { bankAccountId: account._id },
+        ...(account.bankChangeRequestId
+          ? [{ _id: account.bankChangeRequestId }]
+          : []),
+      ],
+    },
+    { $set: { status: "cancelled", reviewedAt: new Date() } }
+  );
+
+  user.bankAccounts.pull(account._id);
+
+  // Default gaya to sab se purana doosra verified default banega.
+  if (wasDefault) {
+    const oldestVerified = (user.bankAccounts || [])
+      .filter((a) => a.status === "verified")
+      .sort(
+        (a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0)
+      )[0];
+    if (oldestVerified) oldestVerified.isDefault = true;
+  }
+  syncDefaultBankDetails(user);
+  await user.save();
+
+  await recordActivity({
+    req,
+    action: "bank_account.deleted",
+    entityType: "User",
+    entityId: user._id,
+    metadata: {
+      bankAccountId: String(req.params.id),
+      bankName: masked.bankName,
+      accountNumberMasked: masked.accountNumberMasked,
+      wasDefault,
+    },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Bank account deleted successfully",
+    data: bankAccountsPayload(user),
+  });
+});
+
+export const setDefaultBankAccount = catchAsync(async (req, res) => {
+  const user = await loadProviderForBankAccounts(req);
+
+  const account = (user.bankAccounts || []).find(
+    (a) => String(a._id) === String(req.params.id)
+  );
+  if (!account) {
+    throw new AppError(httpStatus.NOT_FOUND, "Bank account not found");
+  }
+  if (account.status !== "verified") {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Only a verified bank account can be set as default."
+    );
+  }
+
+  for (const entry of user.bankAccounts) {
+    entry.isDefault = String(entry._id) === String(account._id);
+  }
+  syncDefaultBankDetails(user);
+  await user.save();
+
+  await recordActivity({
+    req,
+    action: "bank_account.default_changed",
+    entityType: "User",
+    entityId: user._id,
+    metadata: {
+      bankAccountId: account._id.toString(),
+      bankName: account.bankName || "",
+      accountNumberMasked: serializeBankAccount(account).accountNumberMasked,
+    },
+  });
+
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Default bank account updated successfully",
+    data: bankAccountsPayload(user),
   });
 });

@@ -59,6 +59,20 @@ const payoutSchema = new mongoose.Schema(
       },
     ],
     stripeDestinationAccountId: { type: String, trim: true, default: "" },
+    // Cashout par provider ne kaun sa bank account chuna (multi-bank).
+    // Account baad me delete ho jaye to bhi snapshot se pata chalta
+    // hai paisa kis account ke liye tha — snapshot hamesha masked.
+    bankAccountId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
+    bankSnapshot: {
+      bankName: { type: String, trim: true, default: "" },
+      accountHolderName: { type: String, trim: true, default: "" },
+      accountNumberMasked: { type: String, trim: true, default: "" },
+      sortCodeMasked: { type: String, trim: true, default: "" },
+    },
     stripeMode: {
       type: String,
       enum: ["manual", "stripe_transfer"],

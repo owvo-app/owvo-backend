@@ -59,22 +59,21 @@ import {
 } from "../utils/completedJobs.util.js";
 import { recordActivity } from "../utils/activityLog.util.js";
 import {
+  defaultVerifiedBankAccount,
+  ensureBankAccounts,
+  serializeBankAccounts,
+  syncDefaultBankDetails,
+} from "../utils/bankAccounts.util.js";
+import {
   ensureDefaultServices,
   ensureProviderServices,
   syncProviderPreferredServices,
 } from "../utils/defaultServices.util.js";
-import {
-  cancelSearchBooking,
-  isSearchBooking,
-} from "../utils/searchBooking.util.js";
 
 const DASHBOARD_ROLES = ["admin", "staff"];
 const USER_ROLES = ["user", "admin", "provider", "staff"];
 const BOOKING_STATUSES = [
   "pending",
-  "searching",
-  "no_provider",
-  "declined",
   "accepted",
   "arrived",
   "ongoing",
@@ -87,10 +86,6 @@ const STAFF_BOOKING_STATUSES = ["accepted", "arrived", "ongoing", "completed", "
 // sakti hain - baqi sab 400. Har tabdeeli statusHistory me bhi likhi jati hai.
 const BOOKING_TRANSITIONS = {
   pending: ["accepted", "cancelled"],
-  // Searching booking admin sirf cancel kar sakta hai (hold release
-  // ke sath) — accept sirf provider ke atomic raaste se hota hai.
-  searching: ["cancelled"],
-  no_provider: ["cancelled"],
   accepted: ["arrived", "cancelled"],
   arrived: ["ongoing", "cancelled"],
   ongoing: ["completed", "cancelled"],
@@ -277,7 +272,7 @@ const getRevenueGroupFormat = (range) => {
 };
 
 const dashboardUserSelect =
-  "-password -refreshToken -verificationInfo.token -bankDetails.accountNumber -bankDetails.sortCode";
+  "-password -refreshToken -verificationInfo.token -bankDetails.accountNumber -bankDetails.sortCode -bankAccounts.accountNumber -bankAccounts.sortCode -bankAccounts.statement";
 const providerVerificationSelect =
   "-password -refreshToken -verificationInfo.token";
 const maskSensitiveValue = (value, visible = 4) => {
@@ -295,6 +290,11 @@ const maskProviderVerificationPayload = (provider) => {
       accountNumber: maskSensitiveValue(data.bankDetails.accountNumber),
       sortCode: maskSensitiveValue(data.bankDetails.sortCode, 2),
     };
+  }
+
+  // Multi-bank accounts admin ko bhi sirf masked dikhte hain.
+  if (Array.isArray(data.bankAccounts)) {
+    data.bankAccounts = serializeBankAccounts(data);
   }
 
   if (data.nationalInsuranceNumber) {
@@ -347,7 +347,6 @@ const serviceEditableFields = [
   "carName",
   "carModel",
   "description",
-  "durationMinutes",
   "isActive",
 ];
 
@@ -755,7 +754,7 @@ export const getUpcomingBookings = catchAsync(async (req, res) => {
     ...(Object.keys(dateFilter("bookingDate", req.query)).length
       ? dateFilter("bookingDate", req.query)
       : { bookingDate: { $gte: new Date() } }),
-    status: { $in: ["pending", "searching", "no_provider", "accepted", "arrived", "ongoing"] },
+    status: { $in: ["pending", "accepted", "arrived", "ongoing"] },
   })
     .populate(bookingPopulate)
     .sort({ bookingDate: 1 })
@@ -779,7 +778,7 @@ export const getTrackingLive = catchAsync(async (req, res) => {
   const now = new Date();
   const todayStart = startOfDay(now);
   const travellingSince = new Date(now.getTime() - 15 * 60 * 1000); // 15 min
-  const ACTIVE_STATUSES = ["searching", "no_provider", "accepted", "arrived", "ongoing"];
+  const ACTIVE_STATUSES = ["accepted", "arrived", "ongoing"];
 
   const [
     activeBookings,
@@ -805,9 +804,7 @@ export const getTrackingLive = catchAsync(async (req, res) => {
     Booking.distinct("provider", { status: { $in: ACTIVE_STATUSES } }),
   ]);
 
-  const busyProviderIds = new Set(
-    providersWithActiveBooking.filter(Boolean).map(String)
-  );
+  const busyProviderIds = new Set(providersWithActiveBooking.map(String));
 
   // Customers travelling — fresh live location + abhi pahunche nahi
   // (accepted = raste me, ongoing = wash shuru lekin location fresh = abhi safar me)
@@ -822,35 +819,22 @@ export const getTrackingLive = catchAsync(async (req, res) => {
   const bookings = activeBookings.map((b) => {
     const p = b.provider || {};
     const coords = p.location?.coordinates; // GeoJSON: [lng, lat]
-    const providerId = p._id ? String(p._id) : null;
+    const providerId = String(p._id || b.provider);
     return {
       id: b._id.toString(),
       status: b.status,
-      searchRound: b.searchRound || 0,
       service: b.service?.title || "Wash",
       price: b.finalPrice,
       // Washer — FIXED driveway (client: washer live movement track nahi karni)
-      washerName:
-        p.name ||
-        (b.status === "searching"
-          ? "Searching for a provider…"
-          : b.status === "no_provider"
-            ? "No provider found yet"
-            : "—"),
+      washerName: p.name || "—",
       washerPhone: p.phoneNumber || "",
       washerStatus: busyProviderIds.has(providerId)
         ? "busy"
         : !p.isOnline
           ? "offline"
           : "online",
-      // Searching booking ka provider nahi — customer ki search
-      // location hi pin hai.
-      drivewayLat: Array.isArray(coords)
-        ? coords[1]
-        : b.address?.latitude ?? null,
-      drivewayLng: Array.isArray(coords)
-        ? coords[0]
-        : b.address?.longitude ?? null,
+      drivewayLat: Array.isArray(coords) ? coords[1] : null,
+      drivewayLng: Array.isArray(coords) ? coords[0] : null,
       drivewayAddress: [
         p.serviceLocationAddress?.streetAddress,
         p.serviceLocationAddress?.city,
@@ -1494,11 +1478,7 @@ const bkBuildBookingFilters = async (query) => {
   if (query.serviceId && mongoose.Types.ObjectId.isValid(query.serviceId)) {
     filter.service = query.serviceId;
   }
-  if (
-    ["paid", "pending", "failed", "authorised", "released", "capture_failed"].includes(
-      query.paymentStatus
-    )
-  ) {
+  if (["paid", "pending", "failed"].includes(query.paymentStatus)) {
     filter["payment.status"] = query.paymentStatus;
   }
   if (query.paymentStatus === "refunded") {
@@ -1538,7 +1518,7 @@ const bkBuildBookingFilters = async (query) => {
     delete filter.bookingDate;
     filter.scheduledAt = { $gte: bkLondonStartOfToday() };
     if (!query.status) {
-      filter.status = { $in: ["pending", "searching", "no_provider", "accepted", "arrived", "ongoing"] };
+      filter.status = { $in: ["pending", "accepted", "arrived", "ongoing"] };
     }
   }
 
@@ -1667,8 +1647,6 @@ export const getAdminBookings = catchAsync(async (req, res) => {
   ]);
   const byStatus = {
     pending: 0,
-    searching: 0,
-    no_provider: 0,
     accepted: 0,
     arrived: 0,
     ongoing: 0,
@@ -1950,20 +1928,6 @@ export const updateAdminBookingStatus = catchAsync(async (req, res) => {
       httpStatus.BAD_REQUEST,
       "A cancellation reason is required"
     );
-  }
-
-  if (status === "cancelled" && isSearchBooking(booking)) {
-    const cancelled = await cancelSearchBooking(booking, {
-      by: "admin",
-      reason: cleanReason,
-      req,
-    });
-    return sendResponse(res, {
-      statusCode: httpStatus.OK,
-      success: true,
-      message: "Booking cancelled and payment hold released",
-      data: cancelled,
-    });
   }
 
   // Accept modal ka Select Provider: accept ke waqt provider badla ja
@@ -3736,12 +3700,7 @@ export const updateAdminCatalogService = catchAsync(async (req, res) => {
 
   serviceEditableFields.forEach((field) => {
     if (req.body?.[field] !== undefined) {
-      service[field] =
-        field === "price"
-          ? asMoney(req.body[field])
-          : field === "durationMinutes"
-            ? Math.max(0, Math.round(Number(req.body[field]) || 0))
-            : req.body[field];
+      service[field] = field === "price" ? asMoney(req.body[field]) : req.body[field];
     }
   });
 
@@ -3759,7 +3718,6 @@ export const updateAdminCatalogService = catchAsync(async (req, res) => {
     carName: service.carName,
     carModel: service.carModel,
     description: service.description,
-    durationMinutes: service.durationMinutes || 0,
   };
 
   const nowActive = service.isActive !== false;
@@ -3844,7 +3802,6 @@ export const createAdminCatalogService = catchAsync(async (req, res) => {
     carName,
     carModel,
     description,
-    durationMinutes,
     isActive,
   } = req.body ?? {};
 
@@ -3885,7 +3842,6 @@ export const createAdminCatalogService = catchAsync(async (req, res) => {
     carName: carName?.toString().trim() || "Any car",
     carModel: carModel?.toString().trim() || "Any model",
     description: description?.toString().trim() || "",
-    durationMinutes: Math.max(0, Math.round(Number(durationMinutes) || 0)),
     isActive: isActive === undefined ? true : Boolean(isActive),
   });
 
@@ -6396,7 +6352,7 @@ export const getAdminBookingMessages = catchAsync(async (req, res) => {
     .lean();
 
   const customerId = booking.user.toString();
-  const providerId = booking.provider?.toString() || null;
+  const providerId = booking.provider.toString();
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -6437,7 +6393,7 @@ export const sendAdminBookingMessage = catchAsync(async (req, res) => {
     booking: booking._id,
     sender: req.user._id,
     recipient: booking.user,
-    participants: [booking.user, booking.provider, req.user._id].filter(Boolean),
+    participants: [booking.user, booking.provider, req.user._id],
     text,
   });
 
@@ -6456,9 +6412,7 @@ export const sendAdminBookingMessage = catchAsync(async (req, res) => {
   // Dono taraf live delivery + offline ho to push.
   try {
     emitToUser(booking.user.toString(), "chat_message", payload);
-    if (booking.provider) {
-      emitToUser(booking.provider.toString(), "chat_message", payload);
-    }
+    emitToUser(booking.provider.toString(), "chat_message", payload);
   } catch (e) {
     /* socket optional */
   }
@@ -6469,9 +6423,7 @@ export const sendAdminBookingMessage = catchAsync(async (req, res) => {
       data: { type: "chat_message", bookingId: booking._id.toString() },
     };
     notifyUser(booking.user.toString(), pushPayload);
-    if (booking.provider) {
-      notifyUser(booking.provider.toString(), pushPayload);
-    }
+    notifyUser(booking.provider.toString(), pushPayload);
   } catch (e) {
     /* push best effort */
   }
@@ -7033,6 +6985,8 @@ export const getAdminTransactions = catchAsync(async (req, res) => {
       provider: txnPartyOf(p.provider),
       bookingId: null,
       failureReason: p.failureReason || "",
+      bankAccountId: p.bankAccountId || null,
+      bankSnapshot: p.bankSnapshot || null,
       createdAt: p.createdAt,
     });
   }
@@ -7980,6 +7934,7 @@ const bankRequestAdminView = (r) => {
     },
     type: r.type,
     status: r.status,
+    bankAccountId: r.bankAccountId || null,
     accountHolderName: nd.accountHolderName || "",
     bankName: nd.bankName || "",
     accountNumberMasked: nd.accountNumber
@@ -8000,7 +7955,7 @@ export const getBankChangeRequests = catchAsync(async (req, res) => {
   const filter = {};
   if (
     req.query.status &&
-    ["pending", "approved", "rejected"].includes(req.query.status)
+    ["pending", "approved", "rejected", "cancelled"].includes(req.query.status)
   ) {
     filter.status = req.query.status;
   }
@@ -8034,24 +7989,68 @@ export const approveBankChangeRequest = catchAsync(async (req, res) => {
     throw new AppError(httpStatus.NOT_FOUND, "Provider not found");
   }
 
+  // Multi-bank: pending darkhwast ka linked account (purani legacy
+  // darkhwast ka bhi migration se ban/link ho jata hai).
+  await ensureBankAccounts(provider);
+  let account = (provider.bankAccounts || []).find(
+    (a) =>
+      (request.bankAccountId &&
+        String(a._id) === String(request.bankAccountId)) ||
+      (a.bankChangeRequestId &&
+        String(a.bankChangeRequestId) === String(request._id))
+  );
+  if (!account) {
+    provider.bankAccounts.push({
+      bankName: request.newDetails.bankName || "",
+      accountHolderName: request.newDetails.accountHolderName || "",
+      accountNumber: request.newDetails.accountNumber || "",
+      sortCode: request.newDetails.sortCode || "",
+      bankAddress: request.newDetails.address || "",
+      city: request.newDetails.city || "",
+      postcode: request.newDetails.postcode || "",
+      statement: {
+        public_id: request.statementPublicId || "",
+        url: request.statementUrl || "",
+      },
+      status: "pending",
+      isDefault: false,
+      bankChangeRequestId: request._id,
+    });
+    account = provider.bankAccounts[provider.bankAccounts.length - 1];
+    request.bankAccountId = account._id;
+  }
+
+  // 'add' wala account default TABHI banta hai jab koi verified
+  // default na ho; legacy initial/change purani tarah default ban
+  // jata hai (bankDetails mirror isi se sync hota hai).
+  const existingDefault = defaultVerifiedBankAccount(provider);
+  const willBeDefault =
+    request.type !== "add" ||
+    !existingDefault ||
+    String(existingDefault._id) === String(account._id);
+
   // Stripe check pehle: Connect account ho to nayi bank wahan lagti
-  // hai. Stripe ke mana karne par yahin ruk jao — details active
-  // nahi hongi aur darkhwast pending hi rahegi.
-  let stripeVerified = false;
+  // hai. Stripe ke mana karne par yahin ruk jao — account pending
+  // hi rahega aur darkhwast bhi pending. default_for_currency sirf
+  // tab jab ye account asal default ban raha ho, warna 'add' wala
+  // account chupke se payout ka default ban jayega.
+  let stripeVerified = Boolean(account.stripeExternalAccountId);
   const connectAccountId = provider.stripeConnect?.accountId;
-  if (connectAccountId) {
+  if (connectAccountId && !account.stripeExternalAccountId) {
     try {
-      await getStripe().accounts.createExternalAccount(connectAccountId, {
-        external_account: {
-          object: "bank_account",
-          country: "GB",
-          currency: "gbp",
-          account_holder_name: request.newDetails.accountHolderName,
-          account_number: request.newDetails.accountNumber,
-          routing_number: request.newDetails.sortCode,
-        },
-        default_for_currency: true,
-      });
+      const externalAccount =
+        await getStripe().accounts.createExternalAccount(connectAccountId, {
+          external_account: {
+            object: "bank_account",
+            country: "GB",
+            currency: "gbp",
+            account_holder_name: request.newDetails.accountHolderName,
+            account_number: request.newDetails.accountNumber,
+            routing_number: request.newDetails.sortCode,
+          },
+          default_for_currency: willBeDefault,
+        });
+      account.stripeExternalAccountId = externalAccount?.id || "";
       stripeVerified = true;
     } catch (stripeError) {
       throw new AppError(
@@ -8063,26 +8062,29 @@ export const approveBankChangeRequest = catchAsync(async (req, res) => {
     }
   }
 
-  provider.bankDetails = {
-    accountHolderName: request.newDetails.accountHolderName || "",
-    address: request.newDetails.address || "",
-    city: request.newDetails.city || "",
-    postcode: request.newDetails.postcode || "",
-    dateOfBirth: request.newDetails.dateOfBirth || null,
-    accountNumber: request.newDetails.accountNumber || "",
-    sortCode: request.newDetails.sortCode || "",
-    bankName: request.newDetails.bankName || "",
-  };
-  const bd = provider.bankDetails;
-  provider.isBankCompleted = Boolean(
-    bd.accountHolderName &&
-      bd.address &&
-      bd.city &&
-      bd.postcode &&
-      bd.dateOfBirth &&
-      bd.accountNumber &&
-      bd.sortCode
-  );
+  account.bankName = request.newDetails.bankName || account.bankName || "";
+  account.accountHolderName =
+    request.newDetails.accountHolderName || account.accountHolderName || "";
+  account.accountNumber =
+    request.newDetails.accountNumber || account.accountNumber || "";
+  account.sortCode = request.newDetails.sortCode || account.sortCode || "";
+  account.bankAddress = request.newDetails.address || account.bankAddress || "";
+  account.city = request.newDetails.city || account.city || "";
+  account.postcode = request.newDetails.postcode || account.postcode || "";
+  account.status = "verified";
+  account.rejectionReason = "";
+  account.verifiedAt = new Date();
+  account.bankChangeRequestId = request._id;
+  if (willBeDefault) {
+    for (const entry of provider.bankAccounts) entry.isDefault = false;
+    account.isDefault = true;
+  }
+  if (request.newDetails.dateOfBirth && !provider.bankDetails?.dateOfBirth) {
+    provider.bankDetails.dateOfBirth = request.newDetails.dateOfBirth;
+  }
+  // Legacy mirror (bankDetails/isBankCompleted/bankVerificationStatus)
+  // default verified account se sync.
+  syncDefaultBankDetails(provider);
   await provider.save();
 
   request.status = "approved";
@@ -8142,11 +8144,37 @@ export const rejectBankChangeRequest = catchAsync(async (req, res) => {
     );
   }
 
+  // Multi-bank: linked pending account bhi rejected + wajah ke saath
+  // (legacy darkhwast ka account migration se ban/link ho jata hai —
+  // is liye provider request rejected hone se PEHLE load karte hain,
+  // migration sirf pending darkhwaston ko link karti hai).
+  // Verified account ko kabhi downgrade nahi karte.
+  const provider = await User.findById(request.provider);
+  let account = null;
+  if (provider) {
+    await ensureBankAccounts(provider);
+    account = (provider.bankAccounts || []).find(
+      (a) =>
+        (request.bankAccountId &&
+          String(a._id) === String(request.bankAccountId)) ||
+        (a.bankChangeRequestId &&
+          String(a.bankChangeRequestId) === String(request._id))
+    );
+  }
+
   request.status = "rejected";
   request.rejectionReason = reason;
   request.reviewedBy = req.user._id;
   request.reviewedAt = new Date();
   await request.save();
+
+  if (provider && account && account.status === "pending") {
+    account.status = "rejected";
+    account.rejectionReason = reason;
+    account.isDefault = false;
+    syncDefaultBankDetails(provider);
+    await provider.save();
+  }
 
   await notifyUser(request.provider, {
     title: "Bank details rejected",

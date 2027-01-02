@@ -20,6 +20,7 @@ import {
   recordPolicyAcceptances,
 } from "./policy.controller.js";
 import { POLICY_TYPES_BY_AUDIENCE } from "../model/policyDocument.model.js";
+import { serializeBankAccounts } from "../utils/bankAccounts.util.js";
 
 
 const generateVerificationCode = () => {
@@ -33,6 +34,23 @@ const getSafeUser = (user) => {
   delete userObj.password;
   delete userObj.refreshToken;
   delete userObj.password_reset_token;
+  // Asal account number/sort code login response me kabhi nahi —
+  // sirf masked shakal (multi-bank accounts bhi serialized).
+  if (userObj.bankDetails) {
+    const bd = userObj.bankDetails;
+    const digits = String(bd.accountNumber || "").replace(/\D/g, "");
+    const sort = String(bd.sortCode || "").replace(/\D/g, "");
+    userObj.bankDetails = {
+      ...bd,
+      accountNumber: undefined,
+      sortCode: undefined,
+      accountNumberMasked: digits ? `${digits.slice(0, 4)} ••••` : "",
+      sortCodeMasked: sort.length === 6 ? `••-••-${sort.slice(4)}` : "",
+    };
+    delete userObj.bankDetails.accountNumber;
+    delete userObj.bankDetails.sortCode;
+  }
+  userObj.bankAccounts = serializeBankAccounts(user);
   return userObj;
 };
 

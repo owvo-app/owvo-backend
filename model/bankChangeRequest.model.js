@@ -14,10 +14,11 @@ const bankChangeRequestSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
-    // 'initial' = pehli dafa bank lagana; 'change' = tabdeeli
+    // 'initial' = pehli dafa bank lagana; 'change' = tabdeeli;
+    // 'add' = multi-bank me naya account jorna
     type: {
       type: String,
-      enum: ["initial", "change"],
+      enum: ["initial", "change", "add"],
       default: "change",
     },
     newDetails: {
@@ -34,11 +35,18 @@ const bankChangeRequestSchema = new mongoose.Schema(
     statementPublicId: { type: String, default: "" },
     status: {
       type: String,
-      enum: ["pending", "approved", "rejected"],
+      enum: ["pending", "approved", "rejected", "cancelled"],
       default: "pending",
       index: true,
     },
     rejectionReason: { type: String, default: "" },
+    // Multi-bank: ye darkhwast kis User.bankAccounts entry ke liye hai
+    // (purani darkhwaston par null — approve/reject par account
+    // number+sort se dhoondh/bana lete hain).
+    bankAccountId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
     // Approve ke waqt Stripe Connect par bank qabool hua ya nahi
     // (bina Connect walay provider par false rehta hai — wahan
     // admin ki manzoori hi final hoti hai).

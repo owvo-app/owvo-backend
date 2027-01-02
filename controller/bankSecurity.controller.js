@@ -127,12 +127,14 @@ export const sendBankSecurityCode = catchAsync(async (req, res) => {
     );
   }
 
-  // Changing an existing account: prove you know the current one first,
-  // before any code is sent.
+  // Multi-bank add/delete: code to the registered phone/email is the
+  // verification, no confirm-last-4 step (app sends last4: ""). The
+  // legacy change flow still sends last4 and is checked here, and
+  // change-request submission re-checks it server-side regardless.
   const currentAccountNumber = user.bankDetails?.accountNumber;
-  if (currentAccountNumber) {
+  if (currentAccountNumber && String(last4 || "").replace(/\D/g, "")) {
     const expectedLast4 = String(currentAccountNumber).slice(-4);
-    if (!last4 || String(last4).replace(/\D/g, "") !== expectedLast4) {
+    if (String(last4).replace(/\D/g, "") !== expectedLast4) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
         "The last four digits do not match your current bank account."

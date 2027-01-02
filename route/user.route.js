@@ -2,6 +2,10 @@ import express from "express";
 import {
   changePassword,
   getBankDetails,
+  getBankAccounts,
+  addBankAccount,
+  deleteBankAccount,
+  setDefaultBankAccount,
   submitBankChangeRequest,
   getBankChangeStatus,
   getProfile,
@@ -67,6 +71,17 @@ router.post(
   submitBankChangeRequest
 );
 router.get("/bank/change-request/status", protect, getBankChangeStatus);
+// Multi-bank accounts. POST multipart hai (statement "document" field),
+// securityToken body me lazmi; DELETE ke body me bhi securityToken.
+router.get("/bank/accounts", protect, getBankAccounts);
+router.post(
+  "/bank/accounts",
+  protect,
+  upload.single("document"),
+  addBankAccount
+);
+router.delete("/bank/accounts/:id", protect, deleteBankAccount);
+router.patch("/bank/accounts/:id/default", protect, setDefaultBankAccount);
 // Bank-change security code (SMS/email) — token from verify-code is
 // required by POST /bank/change-request when changing an account.
 router.get("/bank/security/options", protect, getBankSecurityOptions);

@@ -9,6 +9,11 @@ import {
   getUnpaidBookingEarnings,
 } from "../utils/money.util.js";
 import { attemptPayoutTransfer } from "../utils/payout.util.js";
+import {
+  bankSnapshotForPayout,
+  defaultVerifiedBankAccount,
+  ensureBankAccounts,
+} from "../utils/bankAccounts.util.js";
 import { getServiceAreaState, coverageForPostcode, providerPostcodeOf, isProviderCovered } from "../utils/serviceArea.util.js";
 import Stripe from "stripe";
 import { paymentInfo } from "../model/payment.model.js";
@@ -1010,6 +1015,40 @@ export const requestCashOut = catchAsync(async (req, res) => {
     throw new AppError(httpStatus.FORBIDDEN, "Only providers can cash out");
   }
 
+  // Multi-bank: cashout ke waqt bank account chuna ja sakta hai
+  // (bankAccountId). Na bheja jaye to default verified account.
+  // Verified account lazmi hai — legacy bankDetails walay purane
+  // providers ka account migration se verified/default ban jata
+  // hai, is liye woh rukte nahi; jis ke paas verified account hi
+  // nahi, usay pehle add+verify karna hoga (paisa unverified
+  // account par kabhi nahi).
+  const provider = await User.findById(providerId);
+  if (!provider) {
+    throw new AppError(httpStatus.NOT_FOUND, "Provider not found");
+  }
+  await ensureBankAccounts(provider);
+  const requestedBankAccountId = req.body?.bankAccountId || null;
+  let payoutBankAccount = null;
+  if (requestedBankAccountId) {
+    payoutBankAccount = (provider.bankAccounts || []).find(
+      (a) => String(a._id) === String(requestedBankAccountId)
+    );
+    if (!payoutBankAccount || payoutBankAccount.status !== "verified") {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "Please select a verified bank account for this cash out."
+      );
+    }
+  } else {
+    payoutBankAccount = defaultVerifiedBankAccount(provider);
+  }
+  if (!payoutBankAccount) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "Add and verify a bank account before cashing out"
+    );
+  }
+
   // Pehle se ek booking payout chal raha ho to dusra nahi banta
   // (bonus payouts is check se bahar hain — un ka hisaab alag hai).
   const existingPending = await Payout.findOne({
@@ -1048,6 +1087,8 @@ export const requestCashOut = catchAsync(async (req, res) => {
     status: "pending",
     payoutDate: new Date(),
     source: "booking",
+    bankAccountId: payoutBankAccount._id,
+    bankSnapshot: bankSnapshotForPayout(payoutBankAccount),
     bookingIds: unpaidRows
       .filter((row) => !row.held)
       .map((row) => row.bookingId),
@@ -1074,6 +1115,9 @@ export const requestCashOut = catchAsync(async (req, res) => {
       payoutId: payout._id.toString(),
       amount: payout.amount,
       actor: "Provider",
+      bankAccountId: payoutBankAccount._id.toString(),
+      bankName: payout.bankSnapshot?.bankName || "",
+      accountNumberMasked: payout.bankSnapshot?.accountNumberMasked || "",
     },
   });
 
@@ -1086,6 +1130,8 @@ export const requestCashOut = catchAsync(async (req, res) => {
       amount: payout.amount,
       status: payout.status,
       mode: payout.mode,
+      bankAccountId: payout.bankAccountId,
+      bankSnapshot: payout.bankSnapshot,
     },
   });
 });

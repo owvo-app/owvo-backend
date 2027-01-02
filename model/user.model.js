@@ -318,6 +318,58 @@ const userSchema = new Schema(
       bankName: { type: String, trim: true, default: "" },
     },
 
+    // Multi-bank: provider ke saaray bank accounts (source of truth).
+    // Upar wala bankDetails sirf legacy mirror hai — hamesha default
+    // verified account ki copy (utils/bankAccounts.util.js sync karta
+    // hai), taake purani app/admin code wohi account dekhe.
+    bankAccounts: {
+      type: [
+        new Schema(
+          {
+            bankName: { type: String, trim: true, default: "" },
+            accountHolderName: { type: String, trim: true, default: "" },
+            accountNumber: { type: String, trim: true, default: "" },
+            sortCode: { type: String, trim: true, default: "" },
+            bankAddress: { type: String, trim: true, default: "" },
+            city: { type: String, trim: true, default: "" },
+            postcode: { type: String, trim: true, default: "" },
+            statement: {
+              public_id: { type: String, default: "" },
+              url: { type: String, default: "" },
+            },
+            status: {
+              type: String,
+              enum: ["verified", "pending", "rejected"],
+              default: "pending",
+            },
+            rejectionReason: { type: String, trim: true, default: "" },
+            // Sirf ek verified account default ho sakta hai.
+            isDefault: { type: Boolean, default: false },
+            // Stripe Connect par is account ka external account id
+            // (approve par banta hai; cashout par isi ko default
+            // external account bana kar payout bhejte hain).
+            stripeExternalAccountId: { type: String, trim: true, default: "" },
+            bankChangeRequestId: {
+              type: Schema.Types.ObjectId,
+              ref: "BankChangeRequest",
+              default: null,
+            },
+            verifiedAt: { type: Date, default: null },
+          },
+          { timestamps: true }
+        ),
+      ],
+      default: [],
+    },
+    // Default account ki halat ka legacy mirror:
+    // verified = default verified hai; pending = sirf pending hai;
+    // none = koi verified/pending account nahi.
+    bankVerificationStatus: {
+      type: String,
+      enum: ["verified", "pending", "none"],
+      default: "none",
+    },
+
     stripeConnect: {
       accountId: { type: String, trim: true, default: "" },
       payoutsEnabled: { type: Boolean, default: false },

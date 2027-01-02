@@ -25,7 +25,7 @@ export const attemptPayoutTransfer = async (payout) => {
   const [settings, provider] = await Promise.all([
     getPlatformSettingsDoc(),
     User.findById(payout.provider)
-      .select("stripeConnect payoutMode name")
+      .select("stripeConnect payoutMode name bankAccounts")
       .lean(),
   ]);
   if (!settings?.autoPayoutEnabled) return { attempted: false, payout };
@@ -35,6 +35,42 @@ export const attemptPayoutTransfer = async (payout) => {
   if (provider.payoutMode === "manual") return { attempted: false, payout };
 
   try {
+    // Multi-bank: payout ke liye chuna gaya account Stripe Connect
+    // par default external account banao, taake Connect balance se
+    // bank payout usi account me jaye. (Transfer Connect account
+    // tak jata hai; bank tak payout Stripe default external account
+    // par bhejta hai — is liye transfer se pehle switch lazmi hai.)
+    // Switch fail ho to transfer NAHI karte: paisa ghalat bank me
+    // jaane se behtar hai payout failed ho aur admin retry kare.
+    // bankAccountId na ho (purane/admin/cron payouts) to ye qadam
+    // skip — signature aur purana behaviour bilkul waisa hi.
+    if (payout.bankAccountId) {
+      const selected = (provider.bankAccounts || []).find(
+        (a) => String(a._id) === String(payout.bankAccountId)
+      );
+      if (selected?.stripeExternalAccountId) {
+        await getStripe().accounts.updateExternalAccount(
+          provider.stripeConnect.accountId,
+          selected.stripeExternalAccountId,
+          { default_for_currency: true }
+        );
+        payout.attempts.push({
+          action: "stripe_default_external_account_set",
+          result: "ok",
+          note: selected.stripeExternalAccountId,
+        });
+      } else {
+        // Chuna gaya account Stripe par hai hi nahi (masalan approve
+        // ke waqt Connect nahi tha) — transfer default external
+        // account par jayega, jo chuna gaya account NAHI ho sakta.
+        // Record me saaf likho taake admin manual check kare.
+        payout.attempts.push({
+          action: "stripe_external_account_missing",
+          result: "warning",
+          note: "Selected bank account has no Stripe external account; payout will use the current Stripe default. Admin should verify the destination bank.",
+        });
+      }
+    }
     const transfer = await getStripe().transfers.create(
       {
         amount: Math.round(payout.amount * 100),
