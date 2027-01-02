@@ -463,16 +463,24 @@ export const renderStatementPdf = (data, outStream) =>
     const range = doc.bufferedPageRange();
     for (let i = 0; i < range.count; i += 1) {
       doc.switchToPage(range.start + i);
+      // Footer bottom margin (56) ke andar likha jata hai. Margin
+      // waisa hi rakha jaye to PDFKit har footer text par naya
+      // khaali page jod deta hai (1 page ka statement 3 pages ban
+      // jata tha). Footer likhne ke liye bottom margin zero kar
+      // dein aur lineBreak band rakhen — phir koi naya page nahi
+      // banta.
+      doc.page.margins.bottom = 0;
       doc.font("Helvetica").fontSize(8).fillColor(MUTED);
       doc.text(
         `OWVO · ${data.title} · ${provider.name || "Provider"}`,
         left,
         doc.page.height - 38,
-        { width: width - 90 }
+        { width: width - 90, lineBreak: false }
       );
       doc.text(`Page ${i + 1} of ${range.count}`, right - 90, doc.page.height - 38, {
         width: 90,
         align: "right",
+        lineBreak: false,
       });
     }
 
