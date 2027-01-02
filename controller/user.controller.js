@@ -52,11 +52,17 @@ const identifyBankFromSortCode = (sortCode) => {
   return UK_SORT_CODE_BANK_PREFIXES[digits.slice(0, 2)] || "UK Bank Account";
 };
 
-/** "12345678" -> "\u2022\u2022\u2022\u2022 5678" */
+/**
+ * Current account display: "12345678" -> "1234 \u2022\u2022\u2022\u2022".
+ * First four shown, last four hidden: the provider must type the
+ * last four to confirm the account, so they must never be readable
+ * from the card above the input.
+ */
 const maskAccountNumber = (value) => {
   const digits = String(value || "").replace(/\D/g, "");
   if (!digits) return "";
-  return `\u2022\u2022\u2022\u2022 ${digits.slice(-4)}`;
+  if (digits.length <= 4) return "\u2022\u2022\u2022\u2022";
+  return `${digits.slice(0, 4)} \u2022\u2022\u2022\u2022`;
 };
 
 /** "123456" -> "\u2022\u2022-\u2022\u2022-56" */
