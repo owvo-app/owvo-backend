@@ -618,6 +618,30 @@ export const getProviderBookings = catchAsync(async (req, res) => {
     .populate("vehicle", "registrationNo make model year size image isDefault")
     .sort({ createdAt: -1 });
 
+  // Searching recovery (sirf nayi app maange to — purani app ko bilkul
+  // pehle jaisa jawab milta hai): woh searching bookings jin me is
+  // provider ko notify kiya gaya tha aur round abhi baqi hai, taake
+  // socket miss ho jaye to polling se popup aa jaye.
+  if (req.query.includeSearching === "1") {
+    const searching = await Booking.find({
+      status: "searching",
+      searchNotifiedProviders: providerId,
+      searchDeclinedBy: { $ne: providerId },
+      searchExpiresAt: { $gt: new Date() },
+    })
+      .populate(
+        "user",
+        "name email phoneNumber photo location residentialAddress providerAddress customerRatingAverage customerRatingCount"
+      )
+      .populate("service", "title price serviceType carSize carName carModel")
+      .populate("vehicle", "registrationNo make model year size image isDefault")
+      .sort({ createdAt: -1 });
+    const seen = new Set(bookings.map((b) => b._id.toString()));
+    for (const b of searching) {
+      if (!seen.has(b._id.toString())) bookings.unshift(b);
+    }
+  }
+
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
@@ -1840,7 +1864,7 @@ const beginSearchRound = async (req, res, { isRetry }) => {
     });
   }
 
-  const { notifiedCount } = await broadcastSearchRound(updated);
+  const { notifiedCount, diagnostics } = await broadcastSearchRound(updated);
   recordActivity({
     req,
     action: isRetry ? "booking.search_retry" : "booking.search_started",
@@ -1850,6 +1874,7 @@ const beginSearchRound = async (req, res, { isRetry }) => {
       bookingId: updated._id.toString(),
       searchRound: updated.searchRound,
       notifiedProviders: notifiedCount,
+      eligibility: diagnostics || null,
     },
   });
 

@@ -139,16 +139,44 @@ export const resolveCatalogService = async (serviceId) => {
 // Radius bhi nearby wala hi (5 km) — Try Again par daira nahi barhta
 // (client ka khula sawal; barhana ho to SEARCH_RADIUS_METRES badlo).
 export const findEligibleProviders = async (booking) => {
+  const diagnostics = { notifiedCount: 0 };
   const service = await Service.findById(booking.service)
     .select("_id catalogKey title price serviceType durationMinutes")
     .lean();
-  if (!service?.catalogKey) return { service, eligible: [] };
+  if (!service?.catalogKey) {
+    diagnostics.reason = "service_not_found";
+    return { service, eligible: [], diagnostics };
+  }
 
   const lat = Number(booking.address?.latitude);
   const lng = Number(booking.address?.longitude);
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-    return { service, eligible: [] };
+    diagnostics.reason = "booking_location_missing";
+    return { service, eligible: [], diagnostics };
   }
+  // Gate-by-gate ginati sirf diagnostics ke liye (admin activity + log).
+  // Koi gate nahi badla — eligibility pehle jaisi hi hai.
+  try {
+    const [online, approved, policy] = await Promise.all([
+      User.countDocuments({ role: "provider", isOnline: true }),
+      User.countDocuments({
+        role: "provider",
+        isOnline: true,
+        "adminVerification.status": "approved",
+      }),
+      User.countDocuments({
+        role: "provider",
+        isOnline: true,
+        "adminVerification.status": "approved",
+        "enforcement.status": { $nin: ["suspended", "banned"] },
+        "policyAcceptance.safetyGuidelinesAccepted": true,
+        "policyAcceptance.washerAgreementAccepted": true,
+      }),
+    ]);
+    diagnostics.onlineProviders = online;
+    diagnostics.approvedOnline = approved;
+    diagnostics.policyAcceptedOnline = policy;
+  } catch (_) { /* diagnostics fail ho to search nahi rukta */ }
 
   const washers = await User.find({
     role: "provider",
@@ -170,6 +198,7 @@ export const findEligibleProviders = async (booking) => {
   // Simplified flow: Driveway/Local choice — sirf usi type ke
   // providers. providerType na ho to driveway mana jata hai
   // (app ka purana rule). requestedProviderType null = sab.
+  diagnostics.withinRadius = washers.length;
   const typeFiltered =
     booking.requestedProviderType === "driveway" ||
     booking.requestedProviderType === "local"
@@ -183,7 +212,9 @@ export const findEligibleProviders = async (booking) => {
   const declined = new Set(
     (booking.searchDeclinedBy || []).map((id) => id.toString())
   );
+  diagnostics.typeMatched = typeFiltered.length;
   let candidates = typeFiltered.filter((w) => !declined.has(w._id.toString()));
+  diagnostics.notDeclined = candidates.length;
 
   // Service Areas: sirf ACTIVE area walay providers (nearby jaisa hi).
   const saState = await getServiceAreaState();
@@ -192,7 +223,11 @@ export const findEligibleProviders = async (booking) => {
       (w) => coverageForPostcode(saState, providerPostcodeOf(w)).covered
     );
   }
-  if (!candidates.length) return { service, eligible: [] };
+  diagnostics.inServiceArea = candidates.length;
+  if (!candidates.length) {
+    diagnostics.reason = "none_in_service_area_or_earlier_gate";
+    return { service, eligible: [], diagnostics };
+  }
 
   // Jin providers ki service copies kabhi bani hi nahi, un ki pehle bana
   // lo (nearby endpoint bhi yehi karta hai) — warna woh hamesha bahar
@@ -221,6 +256,7 @@ export const findEligibleProviders = async (booking) => {
     copies.map((copy) => [copy.provider.toString(), copy._id])
   );
   candidates = candidates.filter((w) => copyByProvider.has(w._id.toString()));
+  diagnostics.offersService = candidates.length;
 
   const isLater = booking.bookingType === "later";
   const when = isLater
@@ -260,7 +296,11 @@ export const findEligibleProviders = async (booking) => {
     })
   );
 
-  return { service, eligible: checks.filter(Boolean) };
+  const eligible = checks.filter(Boolean);
+  diagnostics.availableNotBusyWithinLimit = eligible.length;
+  diagnostics.notifiedCount = eligible.length;
+  if (!eligible.length) diagnostics.reason = "none_available_or_earlier_gate";
+  return { service, eligible, diagnostics };
 };
 
 // ─── Broadcast ───────────────────────────────────────────────────────────────
@@ -269,7 +309,16 @@ export const findEligibleProviders = async (booking) => {
 // (searchRound / searchExpiresAt) ke sath — provider app 30s ka timer
 // inhi se chalati hai.
 export const broadcastSearchRound = async (booking) => {
-  const { service, eligible } = await findEligibleProviders(booking);
+  const { service, eligible, diagnostics } =
+    await findEligibleProviders(booking);
+  // Har round ki wajah log me — "job kyun nahi gaya" foran pata chale.
+  console.log(
+    "[search] booking=%s round=%s notified=%s diagnostics=%s",
+    booking._id?.toString(),
+    booking.searchRound,
+    eligible.length,
+    JSON.stringify(diagnostics || {})
+  );
 
   const customer = await User.findById(booking.user)
     .select(
@@ -372,7 +421,7 @@ export const broadcastSearchRound = async (booking) => {
     updatedAt: new Date(),
   });
 
-  return { notifiedCount: eligible.length, eligible };
+  return { notifiedCount: eligible.length, eligible, diagnostics };
 };
 
 // Providers ke popup band karna — wohi "booking_cancelled" event jo aaj
