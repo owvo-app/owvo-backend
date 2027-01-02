@@ -13,7 +13,12 @@ import {
   bankSnapshotForPayout,
   defaultVerifiedBankAccount,
   ensureBankAccounts,
+  maskBankAccountNumber,
+  maskBankSortCode,
 } from "../utils/bankAccounts.util.js";
+import { Refund } from "../model/refund.model.js";
+import { EarningAdjustment } from "../model/earningAdjustment.model.js";
+import { renderStatementPdf } from "../utils/earningsStatementPdf.util.js";
 import { getServiceAreaState, coverageForPostcode, providerPostcodeOf, isProviderCovered } from "../utils/serviceArea.util.js";
 import Stripe from "stripe";
 import { paymentInfo } from "../model/payment.model.js";
@@ -2606,6 +2611,383 @@ export const getWalletEarnings = catchAsync(async (req, res) => {
       rows,
     },
   });
+});
+
+/**
+ * GET /washers/wallet/statement.pdf?type=earnings|payout|tax
+ *     &period=today|week|month|custom&from=YYYY-MM-DD&to=YYYY-MM-DD
+ *
+ * Provider ki apni statement PDF (streamed). Hisaab bilkul wohi jo
+ * GET /washers/wallet/earnings ka hai: completed bookings, finalPrice
+ * gross, booking par stamped commission snapshot (na ho to maujooda
+ * platform rate), tips paymentInfo se. Us ke upar asal Refund ledger
+ * (earning reversals), EarningAdjustment (bonus/deduction) aur Payout
+ * records shamil hain — koi dummy figure nahi, khaali period par £0.00.
+ */
+export const getWalletStatementPdf = catchAsync(async (req, res) => {
+  if (req.user?.role !== "provider") {
+    throw new AppError(httpStatus.FORBIDDEN, "Provider only");
+  }
+  const providerId = req.user._id;
+  const type = (req.query.type || "earnings").toString();
+  const period = (req.query.period || "week").toString();
+  const { from, to } = req.query;
+
+  if (!["earnings", "payout", "tax"].includes(type)) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "type must be earnings, payout or tax"
+    );
+  }
+  if (!["today", "week", "month", "custom"].includes(period)) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      "period must be today, week, month or custom"
+    );
+  }
+
+  // Range bilkul getWalletEarnings jaisa (UTC): today = aaj 00:00 UTC se
+  // ab tak, week = Monday 00:00 UTC se, month = mahine ki 1 tareekh se.
+  const now = new Date();
+  let rangeStart;
+  let rangeEnd = now;
+  let periodLabel;
+
+  if (period === "today") {
+    rangeStart = new Date(now);
+    rangeStart.setUTCHours(0, 0, 0, 0);
+    periodLabel = "Today";
+  } else if (period === "month") {
+    rangeStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    periodLabel = "This Month";
+  } else if (period === "custom") {
+    if (!from || !to) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "from and to are required for a custom range"
+      );
+    }
+    rangeStart = new Date(from);
+    rangeEnd = new Date(to);
+    if (isNaN(rangeStart.getTime()) || isNaN(rangeEnd.getTime())) {
+      throw new AppError(httpStatus.BAD_REQUEST, "Invalid from/to date");
+    }
+    // Sirf tareekh (YYYY-MM-DD) di ho to "to" wala din poora shamil hai —
+    // warna us din ki washes statement se ghayb ho jati.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(to).trim())) {
+      rangeEnd.setUTCHours(23, 59, 59, 999);
+    }
+    if (rangeStart > rangeEnd) {
+      throw new AppError(httpStatus.BAD_REQUEST, "from must be before to");
+    }
+    if (rangeEnd - rangeStart > 5 * 366 * 24 * 60 * 60 * 1000) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        "Custom range cannot be longer than 5 years"
+      );
+    }
+    periodLabel = "Custom Period";
+  } else {
+    const currentDay = now.getUTCDay();
+    rangeStart = new Date(now);
+    rangeStart.setUTCDate(now.getUTCDate() - (currentDay === 0 ? 6 : currentDay - 1));
+    rangeStart.setUTCHours(0, 0, 0, 0);
+    periodLabel = "This Week";
+  }
+
+  const provider = await User.findById(providerId).select(
+    "name email role providerAddress serviceLocationAddress residentialAddress bankAccounts bankDetails"
+  );
+  if (!provider) {
+    throw new AppError(httpStatus.NOT_FOUND, "Provider not found");
+  }
+  // Legacy single bankDetails ko multi-bank shakal me laa kar default
+  // verified account pakka kar lo (cashout wala hi rasta).
+  await ensureBankAccounts(provider);
+  const defaultBank = defaultVerifiedBankAccount(provider);
+  const bankLabel = defaultBank
+    ? [
+        defaultBank.bankName || "Bank",
+        maskBankAccountNumber(defaultBank),
+        maskBankSortCode(defaultBank)
+          ? `Sort code ${maskBankSortCode(defaultBank)}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "No verified bank account on file";
+
+  const settings = await getPlatformSettingsDoc();
+  const commissionRate = Number(settings.commissionRate) || 0.25;
+
+  const [bookings, refunds, adjustments, payouts] = await Promise.all([
+    Booking.find({
+      provider: providerId,
+      status: "completed",
+      completedAt: { $gte: rangeStart, $lte: rangeEnd },
+    })
+      .populate("service", "title")
+      .sort({ completedAt: 1 })
+      .lean(),
+    // Refund ledger hi sach hai (money.util bhi yehi parhta hai) —
+    // booking.refund purana summary hai, alag se ginne par double count hoga.
+    Refund.find({
+      provider: providerId,
+      status: "refunded",
+      $or: [
+        { refundedAt: { $gte: rangeStart, $lte: rangeEnd } },
+        {
+          refundedAt: null,
+          createdAt: { $gte: rangeStart, $lte: rangeEnd },
+        },
+      ],
+    })
+      .sort({ refundedAt: 1, createdAt: 1 })
+      .lean(),
+    EarningAdjustment.find({
+      provider: providerId,
+      createdAt: { $gte: rangeStart, $lte: rangeEnd },
+    })
+      .sort({ createdAt: 1 })
+      .lean(),
+    Payout.find({
+      provider: providerId,
+      $or: [
+        { paidAt: { $gte: rangeStart, $lte: rangeEnd } },
+        { payoutDate: { $gte: rangeStart, $lte: rangeEnd } },
+        { createdAt: { $gte: rangeStart, $lte: rangeEnd } },
+      ],
+    })
+      .sort({ createdAt: 1 })
+      .lean(),
+  ]);
+
+  const bookingIds = bookings.map((b) => b._id);
+  const tips = await paymentInfo
+    .find({
+      type: "tips",
+      paymentStatus: "complete",
+      bookingId: { $in: bookingIds },
+    })
+    .lean();
+  const tipByBooking = new Map(tips.map((t) => [String(t.bookingId), t.price || 0]));
+
+  // Har booking ka hisaab getWalletEarnings se lafz-ba-lafz wohi.
+  let grossTotal = 0;
+  let commissionTotal = 0;
+  let tipsTotal = 0;
+  let providerEarningsTotal = 0;
+  const rows = bookings.map((booking) => {
+    const gross = booking.finalPrice || 0;
+    const hasSnapshot =
+      booking.providerNetAmount !== null &&
+      booking.providerNetAmount !== undefined;
+    const commissionAmount = hasSnapshot
+      ? asMoney(booking.commissionAmount)
+      : asMoney(gross * (booking.commissionRate ?? commissionRate));
+    const providerEarning = hasSnapshot
+      ? asMoney(booking.providerNetAmount)
+      : asMoney(gross - commissionAmount);
+    const tip = asMoney(tipByBooking.get(String(booking._id)) || 0);
+    // Stamped rate: booking par likha ho to wohi, warna snapshot
+    // amount se nikala hua asal rate, warna maujooda platform rate.
+    const stampedRate =
+      booking.commissionRate !== null && booking.commissionRate !== undefined
+        ? booking.commissionRate
+        : hasSnapshot && gross > 0
+          ? commissionAmount / gross
+          : commissionRate;
+
+    grossTotal = asMoney(grossTotal + gross);
+    commissionTotal = asMoney(commissionTotal + commissionAmount);
+    tipsTotal = asMoney(tipsTotal + tip);
+    providerEarningsTotal = asMoney(providerEarningsTotal + providerEarning);
+
+    return {
+      date: booking.completedAt,
+      serviceName: booking.service?.title || "Service",
+      price: asMoney(gross),
+      commissionRate: stampedRate,
+      commissionAmount,
+      tip,
+      net: asMoney(providerEarning + tip),
+      providerEarning,
+    };
+  });
+
+  const refundRows = refunds.map((refund) => ({
+    date: refund.refundedAt || refund.createdAt,
+    amount: asMoney(refund.amount),
+    // Provider ki kamai se asal katauti sirf earning reversal hai.
+    reversalAmount: ["reversed", "adjusted"].includes(
+      refund.earningReversal?.status
+    )
+      ? asMoney(refund.earningReversal?.amount || 0)
+      : 0,
+    reason: refund.reason || refund.reasonCategory || "",
+  }));
+  const refundReversalTotal = asMoney(
+    refundRows.reduce((sum, r) => sum + r.reversalAmount, 0)
+  );
+  const refundedToCustomers = asMoney(
+    refundRows.reduce((sum, r) => sum + r.amount, 0)
+  );
+
+  const adjustmentRows = adjustments.map((adj) => ({
+    date: adj.createdAt,
+    type: adj.type,
+    amount: asMoney(adj.amount),
+    reason: adj.reason || "",
+  }));
+  const adjustmentsNet = asMoney(
+    adjustmentRows.reduce(
+      (sum, a) => sum + (a.type === "deduction" ? -a.amount : a.amount),
+      0
+    )
+  );
+
+  const netEarnings = asMoney(
+    providerEarningsTotal + tipsTotal - refundReversalTotal + adjustmentsNet
+  );
+
+  // Payout ki asal tareekh: paidAt, warna payoutDate, warna createdAt.
+  const payoutRows = payouts
+    .map((payout) => ({
+      date: payout.paidAt || payout.payoutDate || payout.createdAt,
+      amount: asMoney(payout.amount),
+      status: payout.status || "pending",
+      bankLabel: [
+        payout.bankSnapshot?.bankName || "",
+        payout.bankSnapshot?.accountNumberMasked || "",
+        payout.bankSnapshot?.sortCodeMasked
+          ? `Sort code ${payout.bankSnapshot.sortCodeMasked}`
+          : "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    }))
+    .filter((p) => p.date >= rangeStart && p.date <= rangeEnd)
+    .sort((a, b) => new Date(a.date) - new Date(b.date))
+    .map((p) => ({
+      ...p,
+      status: p.status.charAt(0).toUpperCase() + p.status.slice(1),
+    }));
+  const paidPayouts = payoutRows.filter((p) => p.status === "Paid");
+  const pendingPayouts = payoutRows.filter((p) =>
+    ["Pending", "Processing"].includes(p.status)
+  );
+
+  // Tax: range ke har mahine ka total, khaali mahina bhi £0.00 ke saath.
+  const months = [];
+  if (type === "tax") {
+    const cursor = new Date(
+      Date.UTC(rangeStart.getUTCFullYear(), rangeStart.getUTCMonth(), 1)
+    );
+    const lastMonth = new Date(
+      Date.UTC(rangeEnd.getUTCFullYear(), rangeEnd.getUTCMonth(), 1)
+    );
+    while (cursor <= lastMonth) {
+      months.push({
+        key: `${cursor.getUTCFullYear()}-${cursor.getUTCMonth()}`,
+        label: cursor.toLocaleDateString("en-GB", {
+          month: "long",
+          year: "numeric",
+          timeZone: "UTC",
+        }),
+        washes: 0,
+        gross: 0,
+        commission: 0,
+        tips: 0,
+        net: 0,
+      });
+      cursor.setUTCMonth(cursor.getUTCMonth() + 1);
+    }
+    const monthByKey = new Map(months.map((m) => [m.key, m]));
+    for (const row of rows) {
+      const completed = new Date(row.date);
+      const month = monthByKey.get(
+        `${completed.getUTCFullYear()}-${completed.getUTCMonth()}`
+      );
+      if (!month) continue;
+      month.washes += 1;
+      month.gross = asMoney(month.gross + row.price);
+      month.commission = asMoney(month.commission + row.commissionAmount);
+      month.tips = asMoney(month.tips + row.tip);
+      month.net = asMoney(month.net + row.net);
+    }
+  }
+
+  const pa = provider.providerAddress || {};
+  const sa = provider.serviceLocationAddress || {};
+  const addressLines = pa.streetAddress
+    ? [
+        pa.streetAddress,
+        [pa.city, pa.postcode].filter(Boolean).join(" "),
+        pa.country || "",
+      ].filter(Boolean)
+    : sa.streetAddress
+      ? [sa.streetAddress, [sa.city, sa.postcode].filter(Boolean).join(" ")].filter(Boolean)
+      : provider.residentialAddress
+        ? [provider.residentialAddress]
+        : ["Address not on file"];
+
+  const titles = {
+    earnings: "Earnings Statement",
+    payout: "Payout Statement",
+    tax: "Tax Summary Statement",
+  };
+  const stamp = (d) => d.toISOString().slice(0, 10).replace(/-/g, "");
+  const filename = `owvo-${type}-statement-${stamp(rangeStart)}-${stamp(rangeEnd)}.pdf`;
+
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+  res.setHeader("Cache-Control", "no-store");
+
+  await renderStatementPdf(
+    {
+      type,
+      title: titles[type],
+      periodLabel,
+      rangeStart,
+      rangeEnd,
+      generatedAt: now,
+      provider: {
+        name: provider.name || "Provider",
+        addressLines,
+        // User model me koi provider code field nahi hai — asal ID hi hai.
+        id: String(provider._id),
+        email: provider.email || "",
+      },
+      summary: {
+        completedWashes: rows.length,
+        gross: grossTotal,
+        commission: commissionTotal,
+        tips: tipsTotal,
+        providerEarnings: providerEarningsTotal,
+        refundReversalTotal,
+        refundCount: refundRows.length,
+        refundedToCustomers,
+        adjustmentsNet,
+        adjustmentCount: adjustmentRows.length,
+        netEarnings,
+        payoutsPaidTotal: asMoney(
+          paidPayouts.reduce((sum, p) => sum + p.amount, 0)
+        ),
+        payoutsPaidCount: paidPayouts.length,
+        payoutsPendingTotal: asMoney(
+          pendingPayouts.reduce((sum, p) => sum + p.amount, 0)
+        ),
+        payoutsPendingCount: pendingPayouts.length,
+        bankLabel,
+      },
+      rows,
+      refunds: refundRows,
+      adjustments: adjustmentRows,
+      payouts: payoutRows,
+      months,
+    },
+    res
+  );
 });
 
 /**

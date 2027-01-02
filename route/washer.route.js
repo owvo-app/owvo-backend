@@ -37,6 +37,7 @@ import {
   getWalletSummary,
   getWalletPayouts,
   getWalletEarnings,
+  getWalletStatementPdf,
   emailWalletStatement,
   // ─── Location ─────────────────────────────────────────────────────────────
   updateWasherLocation,
@@ -68,6 +69,7 @@ router.patch("/notifications/read-all", protect, markAllNotificationsRead);
 router.get("/wallet/summary", protect, getWalletSummary);
 router.get("/wallet/payouts", protect, getWalletPayouts);
 router.get("/wallet/earnings", protect, getWalletEarnings);
+router.get("/wallet/statement.pdf", protect, getWalletStatementPdf);
 router.post("/wallet/email-statement", protect, emailWalletStatement);
 router.get("/availability", protect, getWasherAvailability);
 router.put("/availability", protect, updateWasherAvailability);
